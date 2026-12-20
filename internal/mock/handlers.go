@@ -241,8 +241,14 @@ func (h *Handlers) UpdateConfig(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// Merge into a copy and keep it only if every section is valid, so a
+	// rejected request changes nothing.
 	configMu.Lock()
-	err = h.applyConfigUpdate(incoming)
+	next := h.config
+	err = applyConfigUpdate(&next, incoming)
+	if err == nil {
+		h.config = next
+	}
 	snapshot := h.config
 	configMu.Unlock()
 	if err != nil {
@@ -252,18 +258,17 @@ func (h *Handlers) UpdateConfig(w http.ResponseWriter, r *http.Request) {
 	response.RespondJSON(w, http.StatusOK, snapshot)
 }
 
-// applyConfigUpdate merges each section present in incoming into the current
-// config. The caller holds configMu.
-func (h *Handlers) applyConfigUpdate(incoming map[string]json.RawMessage) error {
+// applyConfigUpdate merges each section present in incoming into cfg.
+func applyConfigUpdate(cfg *MockConfig, incoming map[string]json.RawMessage) error {
 	sections := []struct {
 		name   string
 		target interface{}
 	}{
-		{"event_generation", &h.config.EventGeneration},
-		{"domain_behavior", &h.config.DomainBehavior},
-		{"webhook_delivery", &h.config.WebhookDelivery},
-		{"authentication", &h.config.Authentication},
-		{"storage", &h.config.Storage},
+		{"event_generation", &cfg.EventGeneration},
+		{"domain_behavior", &cfg.DomainBehavior},
+		{"webhook_delivery", &cfg.WebhookDelivery},
+		{"authentication", &cfg.Authentication},
+		{"storage", &cfg.Storage},
 	}
 	for _, sec := range sections {
 		if raw, ok := incoming[sec.name]; ok {
@@ -273,18 +278,17 @@ func (h *Handlers) applyConfigUpdate(incoming map[string]json.RawMessage) error 
 		}
 	}
 	if raw, ok := incoming["api_errors"]; ok {
-		next := h.config.APIErrors
-		err := mergeJSON(raw, &next)
-		if err == nil && next.MessagesStatusCode != 0 && (next.MessagesStatusCode < 400 || next.MessagesStatusCode > 599) {
+		ae := &cfg.APIErrors
+		err := mergeJSON(raw, ae)
+		if err == nil && ae.MessagesStatusCode != 0 && (ae.MessagesStatusCode < 400 || ae.MessagesStatusCode > 599) {
 			err = fmt.Errorf("messages_status_code must be 0 or between 400 and 599")
 		}
-		if err == nil && (next.RetryAfterSeconds < 0 || next.FailCount < 0) {
+		if err == nil && (ae.RetryAfterSeconds < 0 || ae.FailCount < 0) {
 			err = fmt.Errorf("retry_after_seconds and fail_count must not be negative")
 		}
 		if err != nil {
 			return fmt.Errorf("Invalid api_errors: %v", err)
 		}
-		h.config.APIErrors = next
 	}
 	return nil
 }

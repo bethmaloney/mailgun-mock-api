@@ -765,15 +765,17 @@ func TestUpdateConfig_APIErrors(t *testing.T) {
 		`{"api_errors": {"messages_status_code": 200}}`,
 		`{"api_errors": {"messages_status_code": 600}}`,
 		`{"api_errors": {"retry_after_seconds": -1}}`,
+		// A valid section next to an invalid one must not be applied either.
+		`{"event_generation": {"auto_deliver": false}, "api_errors": {"messages_status_code": 200}}`,
 	} {
 		t.Run("rejects "+body, func(t *testing.T) {
-			before := h.Config().APIErrors
+			before := *h.Config()
 			rec := put(body)
 			if rec.Code != http.StatusBadRequest {
 				t.Errorf("expected 400, got %d: %s", rec.Code, rec.Body.String())
 			}
-			if h.Config().APIErrors != before {
-				t.Errorf("expected api_errors unchanged after a rejected update, got %+v", h.Config().APIErrors)
+			if *h.Config() != before {
+				t.Errorf("expected config unchanged after a rejected update, got %+v", *h.Config())
 			}
 		})
 	}
