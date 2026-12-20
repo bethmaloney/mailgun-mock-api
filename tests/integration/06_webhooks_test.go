@@ -2,9 +2,19 @@ package integration
 
 import (
 	"context"
+	"encoding/json"
+	"io"
 	"net/http"
+	"net/http/httptest"
 	"net/url"
+	"strings"
+	"sync"
 	"testing"
+	"time"
+
+	"github.com/mailgun/mailgun-go/v5"
+	"github.com/mailgun/mailgun-go/v5/events"
+	"github.com/mailgun/mailgun-go/v5/mtypes"
 )
 
 func TestWebhooks(t *testing.T) {
@@ -533,3 +543,172 @@ func TestWebhooks(t *testing.T) {
 	})
 }
 
+
+// TestWebhookDelivery sends real mail through the SDK and checks that the
+// mock POSTs Mailgun-shaped webhooks that the SDK itself can verify and parse.
+func TestWebhookDelivery(t *testing.T) {
+	resetServer(t)
+
+	const domain = "webhook-delivery.example.com"
+	resp, err := doFormRequest("POST", "/v4/domains", map[string]string{"name": domain})
+	if err != nil {
+		t.Fatalf("setup: create domain: %v", err)
+	}
+	resp.Body.Close()
+
+	// Receiver: 500 on the first permanent_fail POST so the mock must retry.
+	var mu sync.Mutex
+	received := map[string][]mtypes.WebhookPayload{}
+	failedOnce := false
+	receiver := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var p mtypes.WebhookPayload
+		body, _ := io.ReadAll(r.Body)
+		if err := json.Unmarshal(body, &p); err != nil {
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		mu.Lock()
+		defer mu.Unlock()
+		received[r.URL.Path] = append(received[r.URL.Path], p)
+		if r.URL.Path == "/permanent" && !failedOnce {
+			failedOnce = true
+			w.WriteHeader(http.StatusInternalServerError)
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer receiver.Close()
+
+	waitFor := func(path string, n int) []mtypes.WebhookPayload {
+		t.Helper()
+		deadline := time.Now().Add(5 * time.Second)
+		for {
+			mu.Lock()
+			got := append([]mtypes.WebhookPayload(nil), received[path]...)
+			mu.Unlock()
+			if len(got) >= n || time.Now().After(deadline) {
+				return got
+			}
+			time.Sleep(20 * time.Millisecond)
+		}
+	}
+
+	mg := newMailgunClient()
+	ctx := context.Background()
+	if err := mg.CreateWebhook(ctx, domain, "delivered", []string{receiver.URL + "/delivered"}); err != nil {
+		t.Fatalf("CreateWebhook: %v", err)
+	}
+	if err := mg.CreateWebhook(ctx, domain, "permanent_fail", []string{receiver.URL + "/permanent"}); err != nil {
+		t.Fatalf("CreateWebhook: %v", err)
+	}
+
+	var signingKey struct {
+		Key string `json:"http_signing_key"`
+	}
+	keyResp, err := doRequest("GET", "/v5/accounts/http_signing_key", nil)
+	if err != nil {
+		t.Fatalf("get signing key: %v", err)
+	}
+	readJSON(t, keyResp, &signingKey)
+	mg.SetWebhookSigningKey(signingKey.Key)
+
+	msg := mailgun.NewMessage(domain, "Loans <loans@"+domain+">", "Your application", "Hello", `"Priya Nair" <ruth@example.test>`)
+	if err := msg.AddVariable("application_id", "APP-42"); err != nil {
+		t.Fatalf("AddVariable: %v", err)
+	}
+	sendResp, err := mg.Send(ctx, msg)
+	if err != nil {
+		t.Fatalf("Send: %v", err)
+	}
+
+	t.Run("delivered webhook is signed and parses as a Mailgun event", func(t *testing.T) {
+		got := waitFor("/delivered", 1)
+		if len(got) != 1 {
+			t.Fatalf("expected 1 delivered webhook, got %d", len(got))
+		}
+		ok, err := mg.VerifyWebhookSignature(got[0].Signature)
+		if err != nil || !ok {
+			t.Fatalf("SDK could not verify the signature: ok=%v err=%v", ok, err)
+		}
+		ev, err := events.ParseEvent(got[0].EventData)
+		if err != nil {
+			t.Fatalf("ParseEvent: %v", err)
+		}
+		delivered, isDelivered := ev.(*events.Delivered)
+		if !isDelivered {
+			t.Fatalf("expected *events.Delivered, got %T", ev)
+		}
+		if delivered.Recipient != "ruth@example.test" || delivered.RecipientDomain != "example.test" {
+			t.Errorf("expected bare recipient ruth@example.test / example.test, got %q / %q", delivered.Recipient, delivered.RecipientDomain)
+		}
+		if delivered.Message.Headers.To != `"Priya Nair" <ruth@example.test>` {
+			t.Errorf("expected full To header, got %q", delivered.Message.Headers.To)
+		}
+		if len(delivered.ID) != 22 {
+			t.Errorf("expected a 22-character event id, got %q", delivered.ID)
+		}
+		reporter.Record("Webhooks", "DeliverWebhook", "SDK", !t.Failed(), "")
+	})
+
+	t.Run("fail trigger retries the webhook until it gets 200", func(t *testing.T) {
+		storageKey := strings.Trim(sendResp.ID, "<>")
+		resp, err := doRequest("POST", "/mock/events/"+domain+"/fail/"+storageKey, nil)
+		if err != nil {
+			t.Fatalf("fail trigger: %v", err)
+		}
+		assertStatus(t, resp, http.StatusOK)
+		resp.Body.Close()
+
+		got := waitFor("/permanent", 2)
+		if len(got) != 2 {
+			t.Fatalf("expected the 500 to be retried (2 POSTs), got %d", len(got))
+		}
+		ev, err := events.ParseEvent(got[1].EventData)
+		if err != nil {
+			t.Fatalf("ParseEvent: %v", err)
+		}
+		failed, isFailed := ev.(*events.Failed)
+		if !isFailed {
+			t.Fatalf("expected *events.Failed, got %T", ev)
+		}
+		if failed.Severity != "permanent" || failed.Recipient != "ruth@example.test" {
+			t.Errorf("expected permanent failure for ruth@example.test, got %q for %q", failed.Severity, failed.Recipient)
+		}
+		if uv, _ := failed.UserVariables.(map[string]interface{}); uv["application_id"] != "APP-42" {
+			t.Errorf("expected user-variables.application_id, got %v", failed.UserVariables)
+		}
+
+		var log struct {
+			Items []struct {
+				URL      string `json:"url"`
+				Attempt  int    `json:"attempt"`
+				Success  bool   `json:"success"`
+				Response struct {
+					StatusCode int `json:"status_code"`
+				} `json:"response"`
+			} `json:"items"`
+		}
+		// The receiver sees attempt 2 before the mock records it, so poll
+		// the delivery log until both attempts are there.
+		statuses := map[int]int{}
+		for deadline := time.Now().Add(5 * time.Second); ; time.Sleep(20 * time.Millisecond) {
+			logResp, err := doRequest("GET", "/mock/webhooks/deliveries?limit=100", nil)
+			if err != nil {
+				t.Fatalf("deliveries: %v", err)
+			}
+			readJSON(t, logResp, &log)
+			for _, d := range log.Items {
+				if d.URL == receiver.URL+"/permanent" {
+					statuses[d.Attempt] = d.Response.StatusCode
+				}
+			}
+			if len(statuses) >= 2 || time.Now().After(deadline) {
+				break
+			}
+		}
+		if statuses[1] != 500 || statuses[2] != 200 {
+			t.Errorf("expected attempts 1=500 and 2=200 in the delivery log, got %v", statuses)
+		}
+		reporter.Record("Webhooks", "FailWebhookRetry", "HTTP", !t.Failed(), "")
+	})
+}

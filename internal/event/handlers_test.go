@@ -1613,3 +1613,139 @@ func TestPaginationFollowNext(t *testing.T) {
 		}
 	}
 }
+
+// ---------------------------------------------------------------------------
+// Recipient addresses, event IDs and account fields (Mailgun parity)
+// ---------------------------------------------------------------------------
+
+// A To header with display names gives one event per recipient whose
+// recipient, envelope.targets and message.recipients are the bare address,
+// while message.headers.to keeps the full header.
+func TestDisplayNameRecipientsAreBareInEvents(t *testing.T) {
+	db := setupTestDB(t)
+	cfg := noAutoDeliverConfig()
+	router := setupRouter(db, cfg)
+
+	domainName := "bare.example.com"
+	createTestDomain(t, router, domainName)
+
+	// The quoted comma must not split the first recipient in two.
+	to := `"Nair, Priya" <Ruth@Example.test>, Bob <bob@other.test>, carol@third.test`
+	sendTestMessage(t, router, domainName, defaultMessageFields("sender@bare.example.com", to, "Display names"))
+
+	rec := getEvents(t, router, domainName, map[string]string{"event": "accepted"})
+	var resp eventsResponse
+	decodeJSON(t, rec, &resp)
+
+	want := map[string]string{
+		"Ruth@Example.test": "Example.test",
+		"bob@other.test":    "other.test",
+		"carol@third.test":  "third.test",
+	}
+	if len(resp.Items) != len(want) {
+		t.Fatalf("expected %d accepted events, got %d", len(want), len(resp.Items))
+	}
+	for _, item := range resp.Items {
+		wantDomain, ok := want[item.Recipient]
+		if !ok {
+			t.Errorf("unexpected recipient %q", item.Recipient)
+			continue
+		}
+		delete(want, item.Recipient)
+		if item.RecipientDomain != wantDomain {
+			t.Errorf("%s: expected recipient-domain %q, got %q", item.Recipient, wantDomain, item.RecipientDomain)
+		}
+		if item.Envelope["targets"] != item.Recipient {
+			t.Errorf("%s: expected envelope.targets to be the bare address, got %v", item.Recipient, item.Envelope["targets"])
+		}
+		recipients, _ := item.Message["recipients"].([]interface{})
+		if len(recipients) != 1 || recipients[0] != item.Recipient {
+			t.Errorf("%s: expected message.recipients [%s], got %v", item.Recipient, item.Recipient, item.Message["recipients"])
+		}
+		headers, _ := item.Message["headers"].(map[string]interface{})
+		if headers["to"] != to {
+			t.Errorf("%s: expected message.headers.to to keep the full header %q, got %v", item.Recipient, to, headers["to"])
+		}
+	}
+
+	// The recipient filter matches the bare address.
+	rec = getEvents(t, router, domainName, map[string]string{"recipient": "bob@other.test"})
+	decodeJSON(t, rec, &resp)
+	if len(resp.Items) != 1 {
+		t.Errorf("expected 1 event for recipient=bob@other.test, got %d", len(resp.Items))
+	}
+}
+
+// Event IDs look like Mailgun's: 22 URL-safe base64 characters.
+func TestEventIDsAreMailgunStyle(t *testing.T) {
+	db := setupTestDB(t)
+	router := setupRouter(db, defaultConfig())
+
+	domainName := "ids.example.com"
+	createTestDomain(t, router, domainName)
+	sendTestMessage(t, router, domainName, defaultMessageFields("sender@ids.example.com", "alice@example.com", "IDs"))
+
+	rec := getEvents(t, router, domainName, nil)
+	var resp eventsResponse
+	decodeJSON(t, rec, &resp)
+	if len(resp.Items) < 2 {
+		t.Fatalf("expected accepted and delivered events, got %d", len(resp.Items))
+	}
+	for _, item := range resp.Items {
+		if len(item.ID) != 22 || strings.Trim(item.ID, "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_") != "" {
+			t.Errorf("expected a 22-character base64url id, got %q", item.ID)
+		}
+	}
+
+	// PostgreSQL returns the ID blank-padded to BaseModel's char(36); the
+	// listed ID must still be the 22-character one sent in webhooks.
+	if err := db.Exec("UPDATE events SET id = id || ?", strings.Repeat(" ", 14)).Error; err != nil {
+		t.Fatalf("failed to pad event ids: %v", err)
+	}
+	rec = getEvents(t, router, domainName, nil)
+	var padded eventsResponse
+	decodeJSON(t, rec, &padded)
+	if len(padded.Items) != len(resp.Items) {
+		t.Fatalf("expected %d events after padding, got %d", len(resp.Items), len(padded.Items))
+	}
+	for _, item := range padded.Items {
+		if len(item.ID) != 22 {
+			t.Errorf("expected padding trimmed from a stored id, got %q", item.ID)
+		}
+	}
+}
+
+// Events carry domain.name and account.id; a subaccount's domain reports the
+// subaccount ID.
+func TestEventPayloadIncludesDomainAndAccount(t *testing.T) {
+	db := setupTestDB(t)
+	router := setupRouter(db, noAutoDeliverConfig())
+
+	createTestDomain(t, router, "primary.example.com")
+	createTestDomain(t, router, "sub.example.com")
+	if err := db.Model(&domain.Domain{}).Where("name = ?", "sub.example.com").Update("subaccount_id", "sub-account-123").Error; err != nil {
+		t.Fatalf("failed to assign subaccount: %v", err)
+	}
+
+	for domainName, wantAccount := range map[string]string{
+		"primary.example.com": mock.AccountID,
+		"sub.example.com":     "sub-account-123",
+	} {
+		sendTestMessage(t, router, domainName, defaultMessageFields("sender@"+domainName, "alice@example.com", "Fields"))
+		rec := getEvents(t, router, domainName, nil)
+		var resp struct {
+			Items []map[string]interface{} `json:"items"`
+		}
+		decodeJSON(t, rec, &resp)
+		if len(resp.Items) != 1 {
+			t.Fatalf("%s: expected 1 event, got %d", domainName, len(resp.Items))
+		}
+		item := resp.Items[0]
+		if d, _ := item["domain"].(map[string]interface{}); d["name"] != domainName {
+			t.Errorf("%s: expected domain.name %q, got %v", domainName, domainName, item["domain"])
+		}
+		if a, _ := item["account"].(map[string]interface{}); a["id"] != wantAccount {
+			t.Errorf("%s: expected account.id %q, got %v", domainName, wantAccount, item["account"])
+		}
+	}
+}

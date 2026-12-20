@@ -6,12 +6,16 @@ import (
 	"net/http"
 	"strings"
 
+	"github.com/bethmaloney/mailgun-mock-api/internal/mock"
 	"github.com/bethmaloney/mailgun-mock-api/internal/response"
 	"github.com/go-chi/chi/v5"
 )
 
 // SendMIMEMessage handles POST /v3/{domain_name}/messages.mime.
 func (h *Handlers) SendMIMEMessage(w http.ResponseWriter, r *http.Request) {
+	if mock.SimulatedAPIError(w, h.config) {
+		return
+	}
 	domainName := chi.URLParam(r, "domain_name")
 
 	// Verify domain exists

@@ -5,7 +5,9 @@ import (
 	"crypto/subtle"
 	"errors"
 	"net/http"
+	"regexp"
 	"strings"
+	"time"
 
 	"github.com/bethmaloney/mailgun-mock-api/internal/apikey"
 	"github.com/bethmaloney/mailgun-mock-api/internal/auth"
@@ -102,6 +104,40 @@ func extractBearer(r *http.Request) string {
 	return ""
 }
 
+// sendPathPattern matches the two endpoints a domain sending key may call:
+// POST /v3/{domain}/messages and POST /v3/{domain}/messages.mime.
+var sendPathPattern = regexp.MustCompile(`^/v3/([^/]+)/messages(?:\.mime)?/?$`)
+
+// keyAllows reports whether password is a usable API key for r. It accepts
+// keys issued in the mock UI (managed keys) and keys created with
+// POST /v1/keys that are neither disabled nor expired. A domain sending key
+// (role "sending") may only POST to /messages and /messages.mime for its own
+// domain, as on Mailgun; everything else gets 401.
+func keyAllows(db *gorm.DB, password string, r *http.Request) bool {
+	var managed apikey.ManagedAPIKey
+	if err := db.Where("key_value = ?", password).First(&managed).Error; err == nil {
+		return true
+	}
+
+	var key apikey.APIKey
+	if err := db.Where("secret = ?", password).First(&key).Error; err != nil {
+		return false
+	}
+	if key.IsDisabled || (key.ExpiresAt != nil && time.Now().After(*key.ExpiresAt)) {
+		return false
+	}
+	if key.Role != "sending" {
+		return true
+	}
+
+	m := sendPathPattern.FindStringSubmatch(r.URL.Path)
+	if r.Method != http.MethodPost || m == nil {
+		return false
+	}
+	// A sending key created without domain_name is not tied to a domain.
+	return key.DomainName == nil || *key.DomainName == "" || strings.EqualFold(*key.DomainName, m[1])
+}
+
 // APIAuth returns a chi-compatible middleware that enforces authentication.
 //
 // It supports three authentication paths:
@@ -137,8 +173,7 @@ func APIAuth(configPtr *mock.MockConfig, db *gorm.DB, v *auth.Validator) func(ht
 					unauthorized(w, wwwAuthBasic, "Forbidden")
 					return
 				}
-				var key apikey.ManagedAPIKey
-				if err := db.Where("key_value = ?", password).First(&key).Error; err != nil {
+				if !keyAllows(db, password, r) {
 					unauthorized(w, wwwAuthBasic, "Forbidden")
 					return
 				}
@@ -176,8 +211,7 @@ func APIAuth(configPtr *mock.MockConfig, db *gorm.DB, v *auth.Validator) func(ht
 					response.RespondError(w, http.StatusInternalServerError, "managed_keys mode requires a database connection")
 					return
 				}
-				var key apikey.ManagedAPIKey
-				if err := db.Where("key_value = ?", password).First(&key).Error; err != nil {
+				if !keyAllows(db, password, r) {
 					unauthorized(w, wwwAuthBasic, "Forbidden")
 					return
 				}

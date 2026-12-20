@@ -1081,6 +1081,123 @@ func TestBasicAuth_ManagedKeys_EmptyTable(t *testing.T) {
 	})
 }
 
+// ---------------------------------------------------------------------------
+// Keys created with POST /v1/keys — domain sending keys are scoped
+// ---------------------------------------------------------------------------
+
+// createV1Key stores a key as POST /v1/keys would and returns its secret.
+func createV1Key(t *testing.T, db *gorm.DB, role, domainName string, mutate func(*apikey.APIKey)) string {
+	t.Helper()
+	if err := db.AutoMigrate(&apikey.APIKey{}); err != nil {
+		t.Fatalf("failed to migrate api_keys: %v", err)
+	}
+	key := apikey.APIKey{Role: role, Kind: "user", Secret: fmt.Sprintf("key-%s-%s-%d", role, domainName, time.Now().UnixNano())}
+	if domainName != "" {
+		key.Kind = "domain"
+		key.DomainName = &domainName
+	}
+	if mutate != nil {
+		mutate(&key)
+	}
+	if err := db.Create(&key).Error; err != nil {
+		t.Fatalf("failed to create key: %v", err)
+	}
+	return key.Secret
+}
+
+// A domain sending key may only POST to /messages and /messages.mime for its
+// own domain; every other call gets 401, as on Mailgun.
+func TestAPIAuth_ManagedKeys_DomainSendingKeyScope(t *testing.T) {
+	db := setupTestDB(t)
+	cfg := newMockConfig("managed_keys", "")
+	sendingKey := createV1Key(t, db, "sending", "mg.example.com", nil)
+	handler := middleware.APIAuth(cfg, db, nil)(dummyHandler)
+
+	cases := []struct {
+		method, path string
+		want         int
+	}{
+		{http.MethodPost, "/v3/mg.example.com/messages", http.StatusOK},
+		{http.MethodPost, "/v3/MG.example.com/messages", http.StatusOK},
+		{http.MethodPost, "/v3/mg.example.com/messages.mime", http.StatusOK},
+		{http.MethodPost, "/v3/other.example.com/messages", http.StatusUnauthorized},
+		{http.MethodPost, "/v3/other.example.com/messages.mime", http.StatusUnauthorized},
+		{http.MethodGet, "/v3/mg.example.com/messages", http.StatusUnauthorized},
+		{http.MethodGet, "/v3/mg.example.com/events", http.StatusUnauthorized},
+		{http.MethodGet, "/v3/domains/mg.example.com/messages/abc", http.StatusUnauthorized},
+		{http.MethodPost, "/v3/domains/mg.example.com/messages/abc", http.StatusUnauthorized},
+		{http.MethodGet, "/v4/domains", http.StatusUnauthorized},
+		{http.MethodPost, "/v3/mg.example.com/bounces", http.StatusUnauthorized},
+	}
+	for _, tc := range cases {
+		t.Run(tc.method+" "+tc.path, func(t *testing.T) {
+			req := httptest.NewRequest(tc.method, tc.path, nil)
+			req.Header.Set("Authorization", basicAuthHeader("api", sendingKey))
+			rec := httptest.NewRecorder()
+			handler.ServeHTTP(rec, req)
+			if rec.Code != tc.want {
+				t.Errorf("expected %d, got %d", tc.want, rec.Code)
+			}
+		})
+	}
+}
+
+// Other /v1/keys keys work everywhere unless disabled or expired.
+func TestAPIAuth_ManagedKeys_V1Keys(t *testing.T) {
+	db := setupTestDB(t)
+	cfg := newMockConfig("managed_keys", "")
+	adminKey := createV1Key(t, db, "admin", "", nil)
+	disabledKey := createV1Key(t, db, "admin", "", func(k *apikey.APIKey) { k.IsDisabled = true })
+	expiredKey := createV1Key(t, db, "admin", "", func(k *apikey.APIKey) {
+		past := time.Now().Add(-time.Minute)
+		k.ExpiresAt = &past
+	})
+	handler := middleware.APIAuth(cfg, db, nil)(dummyHandler)
+
+	for name, tc := range map[string]struct {
+		key  string
+		want int
+	}{
+		"admin key":    {adminKey, http.StatusOK},
+		"disabled key": {disabledKey, http.StatusUnauthorized},
+		"expired key":  {expiredKey, http.StatusUnauthorized},
+	} {
+		t.Run(name, func(t *testing.T) {
+			req := httptest.NewRequest(http.MethodGet, "/v4/domains", nil)
+			req.Header.Set("Authorization", basicAuthHeader("api", tc.key))
+			rec := httptest.NewRecorder()
+			handler.ServeHTTP(rec, req)
+			if rec.Code != tc.want {
+				t.Errorf("expected %d, got %d", tc.want, rec.Code)
+			}
+		})
+	}
+}
+
+// The Entra-mode Basic arm applies the same sending-key scope.
+func TestAPIAuth_EntraBasic_DomainSendingKeyScope(t *testing.T) {
+	tp := newTestOIDCProvider(t)
+	defer tp.Server.Close()
+
+	db := setupTestDB(t)
+	cfg := newMockConfig("full", "")
+	sendingKey := createV1Key(t, db, "sending", "mg.example.com", nil)
+	handler := middleware.APIAuth(cfg, db, newTestValidator(t, tp))(dummyHandler)
+
+	for path, want := range map[string]int{
+		"/v3/mg.example.com/messages":    http.StatusOK,
+		"/v3/other.example.com/messages": http.StatusUnauthorized,
+	} {
+		req := httptest.NewRequest(http.MethodPost, path, nil)
+		req.Header.Set("Authorization", basicAuthHeader("api", sendingKey))
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, req)
+		if rec.Code != want {
+			t.Errorf("POST %s: expected %d, got %d", path, want, rec.Code)
+		}
+	}
+}
+
 // ===========================================================================
 // APIAuth — Bearer arm tests (Entra ID JWT validation)
 // ===========================================================================

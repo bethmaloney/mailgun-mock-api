@@ -470,7 +470,7 @@ Response:
 
 | Setting | Type | Default | Description |
 |---------|------|---------|-------------|
-| `webhook_retry_mode` | enum | `immediate` | `immediate`: single attempt, no retries. `realistic`: full retry schedule per Mailgun spec |
+| `webhook_retry_mode` | enum | `immediate` | `immediate`: retries without waiting. `realistic`: Mailgun's schedule (5m, 10m, 15m, 1h, 2h, 4h) |
 | `webhook_timeout_ms` | number | `5000` | Timeout for webhook HTTP requests |
 
 #### Authentication

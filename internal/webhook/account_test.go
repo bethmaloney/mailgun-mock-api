@@ -66,14 +66,17 @@ func accountDefaultConfig() *mock.MockConfig {
 }
 
 // setupAccountRouter creates a chi router with v1 account webhook routes,
-// mock webhook inspection routes, domain routes, v3 domain webhook routes,
-// and message sending routes.
-func setupAccountRouter(db *gorm.DB, cfg *mock.MockConfig) http.Handler {
+// mock webhook inspection and trigger routes, domain routes, v3 domain
+// webhook routes, and message sending routes. Events are sent to webhooks by
+// the returned dispatcher.
+func setupAccountRouter(db *gorm.DB, cfg *mock.MockConfig) (http.Handler, *webhook.Dispatcher) {
 	domain.ResetForTests(db)
 	event.ResetForTests(db)
 	dh := domain.NewHandlers(db, cfg)
 	wh := webhook.NewHandlers(db, cfg)
 	eh := event.NewHandlers(db, cfg)
+	wd := webhook.NewDispatcher(db, cfg)
+	eh.SetDispatcher(wd)
 	mh := message.NewHandlers(db, cfg)
 	mh.SetEventHandlers(eh)
 
@@ -103,20 +106,37 @@ func setupAccountRouter(db *gorm.DB, cfg *mock.MockConfig) http.Handler {
 		r.Delete("/{webhook_id}", wh.DeleteAccountWebhook)
 	})
 
-	// Mock webhook inspection routes
+	// Mock webhook inspection and trigger routes
 	r.Get("/mock/webhooks/deliveries", wh.ListDeliveries)
-	r.Post("/mock/webhooks/trigger", wh.TriggerWebhook)
+	r.Post("/mock/webhooks/trigger", eh.TriggerWebhook)
+	r.Route("/mock/events/{domain}", func(r chi.Router) {
+		r.Post("/deliver/{message_id}", eh.TriggerDeliver)
+		r.Post("/fail/{message_id}", eh.TriggerFail)
+		r.Post("/open/{message_id}", eh.TriggerOpen)
+		r.Post("/click/{message_id}", eh.TriggerClick)
+		r.Post("/unsubscribe/{message_id}", eh.TriggerUnsubscribe)
+		r.Post("/complain/{message_id}", eh.TriggerComplain)
+	})
 
-	return r
+	return r, wd
 }
 
 // setupAccount creates a fresh database, router, and test domain for account
 // webhook tests. Returns the router and database.
 func setupAccount(t *testing.T) (http.Handler, *gorm.DB) {
 	t.Helper()
+	router, db, _, _ := setupDelivery(t)
+	return router, db
+}
+
+// setupDelivery is setupAccount plus the webhook dispatcher and the config,
+// for tests that check webhook deliveries.
+func setupDelivery(t *testing.T) (http.Handler, *gorm.DB, *webhook.Dispatcher, *mock.MockConfig) {
+	t.Helper()
 	db := setupAccountTestDB(t)
 	cfg := accountDefaultConfig()
-	router := setupAccountRouter(db, cfg)
+	cfg.WebhookDelivery = mock.WebhookDeliveryConfig{WebhookRetryMode: "immediate", WebhookTimeoutMs: 2000}
+	router, wd := setupAccountRouter(db, cfg)
 
 	// Create the test domain
 	rec := doRequest(t, router, "POST", "/v4/domains", map[string]string{
@@ -126,7 +146,7 @@ func setupAccount(t *testing.T) (http.Handler, *gorm.DB) {
 		t.Fatalf("failed to create test domain: %s", rec.Body.String())
 	}
 
-	return router, db
+	return router, db, wd, cfg
 }
 
 // doAccountMultipart sends a multipart/form-data request with potentially
@@ -689,90 +709,5 @@ func TestListDeliveries_Empty(t *testing.T) {
 
 	if len(items) != 0 {
 		t.Errorf("expected empty items array, got %d items: %v", len(items), items)
-	}
-}
-
-func TestTriggerWebhook(t *testing.T) {
-	router, _ := setupAccount(t)
-
-	// 1. Set up a domain webhook for "delivered" events so that there is
-	//    a URL to deliver to.
-	rec := doRequestMultiValue(t, router, "POST",
-		fmt.Sprintf("/v3/domains/%s/webhooks", testDomain),
-		[]fieldPair{
-			{key: "id", value: "delivered"},
-			{key: "url", value: "https://example.com/webhook-receiver"},
-		},
-	)
-	assertStatus(t, rec, http.StatusOK)
-
-	// 2. Send a message so a stored message + message ID exist.
-	msgRec := doRequestMultiValue(t, router, "POST",
-		fmt.Sprintf("/v3/%s/messages", testDomain),
-		[]fieldPair{
-			{key: "from", value: fmt.Sprintf("sender@%s", testDomain)},
-			{key: "to", value: "recipient@example.com"},
-			{key: "subject", value: "Trigger test"},
-			{key: "text", value: "Hello from trigger test"},
-		},
-	)
-	assertStatus(t, msgRec, http.StatusOK)
-
-	// Extract the message ID from the send response.
-	var msgBody map[string]interface{}
-	decodeJSON(t, msgRec, &msgBody)
-	messageID, _ := msgBody["id"].(string)
-	if messageID == "" {
-		t.Fatalf("expected non-empty 'id' in message send response, got: %v", msgBody)
-	}
-
-	// 3. Trigger webhook delivery via mock endpoint.
-	triggerBody := map[string]interface{}{
-		"domain":     testDomain,
-		"event_type": "delivered",
-		"recipient":  "recipient@example.com",
-		"message_id": messageID,
-	}
-	triggerRec := doAccountJSON(t, router, "POST", "/mock/webhooks/trigger", triggerBody)
-
-	// The trigger endpoint should return a success status (200 or 202).
-	if triggerRec.Code != http.StatusOK && triggerRec.Code != http.StatusAccepted {
-		t.Errorf("expected success status from trigger, got %d; body=%s",
-			triggerRec.Code, triggerRec.Body.String())
-	}
-
-	// 4. Check the delivery log for the attempt.
-	deliveriesRec := doRequest(t, router, "GET", "/mock/webhooks/deliveries", nil)
-	assertStatus(t, deliveriesRec, http.StatusOK)
-
-	var deliveriesBody map[string]interface{}
-	decodeJSON(t, deliveriesRec, &deliveriesBody)
-
-	items, ok := deliveriesBody["items"].([]interface{})
-	if !ok {
-		t.Fatalf("expected 'items' array in response, got %T: %v",
-			deliveriesBody["items"], deliveriesBody["items"])
-	}
-
-	if len(items) == 0 {
-		t.Fatal("expected at least one delivery attempt after trigger, got none")
-	}
-
-	// Verify the delivery entry has expected fields.
-	delivery, ok := items[0].(map[string]interface{})
-	if !ok {
-		t.Fatalf("expected delivery object, got %T", items[0])
-	}
-
-	if webhookURL, _ := delivery["url"].(string); webhookURL != "https://example.com/webhook-receiver" {
-		t.Errorf("expected url %q, got %q", "https://example.com/webhook-receiver", webhookURL)
-	}
-
-	if eventType, _ := delivery["event_type"].(string); eventType != "delivered" {
-		t.Errorf("expected event_type %q, got %q", "delivered", eventType)
-	}
-
-	if domainName, _ := delivery["domain"].(string); domainName != testDomain {
-		t.Errorf("expected domain %q, got %q", testDomain, domainName)
 	}
 }

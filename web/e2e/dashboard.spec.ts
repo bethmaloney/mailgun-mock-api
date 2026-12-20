@@ -177,22 +177,19 @@ test.describe("Dashboard", () => {
       url: "http://localhost:9999/test-hook",
     });
 
-    // Send a message so we have a message_id to reference
-    const sendResult = await api.sendMessage(DOMAIN, {
+    // Sending a message fires the delivered webhook (auto-deliver is on), so
+    // the delivery shows up without a manual trigger.
+    await api.sendMessage(DOMAIN, {
       from: `sender@${DOMAIN}`,
       to: `recipient@${DOMAIN}`,
       subject: "Webhook delivery test",
       text: "testing webhook deliveries",
     });
-    const messageId = sendResult.id as string;
 
-    // Explicitly trigger the webhook delivery via the mock API
-    await api.triggerWebhook({
-      domain: DOMAIN,
-      event_type: "delivered",
-      recipient: `recipient@${DOMAIN}`,
-      message_id: messageId,
-    });
+    // Delivery runs in the background; wait until the attempt is recorded.
+    await expect
+      .poll(async () => (await api.listWebhookDeliveries()).items.map((d) => d.url))
+      .toContain("http://localhost:9999/test-hook");
 
     await page.goto("/");
     await expect(page.locator("main h1")).toHaveText("Dashboard");
@@ -240,6 +237,54 @@ test.describe("Dashboard", () => {
     await expect(eventCount(page, "accepted")).toHaveText("1", {
       timeout: 5000,
     });
+  });
+
+  test("an older refresh finishing last does not replace newer data", async ({ page, api }) => {
+    await api.createDomain(DOMAIN);
+
+    // Pass the real WebSocket through, keeping a handle to add a notification.
+    let socket: import("@playwright/test").WebSocketRoute | undefined;
+    await page.routeWebSocket(/\/mock\/ws/, (ws) => {
+      ws.connectToServer();
+      socket = ws;
+    });
+
+    await page.goto("/");
+    await expect(statValue(page, "Messages", "Total")).toHaveText("0");
+    await expect.poll(() => socket !== undefined).toBe(true);
+
+    // Hold the response to the next refresh, taken while there are no
+    // messages, until a newer refresh has shown the sent message.
+    let staleFetched!: () => void;
+    const staleTaken = new Promise<void>((resolve) => (staleFetched = resolve));
+    let releaseStale!: () => void;
+    const staleReleased = new Promise<void>((resolve) => (releaseStale = resolve));
+    let held: import("@playwright/test").Request | undefined;
+    await page.route("**/mock/dashboard", async (route) => {
+      if (held) return route.continue();
+      held = route.request();
+      const stale = await route.fetch();
+      staleFetched();
+      await staleReleased;
+      await route.fulfill({ response: stale });
+    });
+
+    socket!.send(JSON.stringify({ type: "message.new", data: {} }));
+    await staleTaken;
+
+    await api.sendMessage(DOMAIN, {
+      from: `sender@${DOMAIN}`,
+      to: `recipient@${DOMAIN}`,
+      subject: "Newer data",
+      text: "hello",
+    });
+    await expect(statValue(page, "Messages", "Total")).toHaveText("1", { timeout: 10000 });
+
+    const staleArrived = page.waitForResponse((resp) => resp.request() === held);
+    releaseStale();
+    await staleArrived;
+    await page.waitForTimeout(300);
+    await expect(statValue(page, "Messages", "Total")).toHaveText("1");
   });
 
   test("auto-refreshes on WebSocket data.reset", async ({ page, api }) => {

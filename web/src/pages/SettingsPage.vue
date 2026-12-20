@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { ref, onMounted } from "vue";
+import { ref, computed, watch, onMounted, onUnmounted } from "vue";
 import { api } from "@/api/client";
 
 // --- Types ---
@@ -32,12 +32,19 @@ interface Storage {
   max_events: number;
 }
 
+interface APIErrors {
+  messages_status_code: number;
+  retry_after_seconds: number;
+  fail_count: number;
+}
+
 interface MockConfig {
   event_generation: EventGeneration;
   domain_behavior: DomainBehavior;
   webhook_delivery: WebhookDelivery;
   authentication: Authentication;
   storage: Storage;
+  api_errors: APIErrors;
 }
 
 interface Domain {
@@ -89,12 +96,31 @@ const storage = ref<Storage>({
   max_events: 0,
 });
 
+const apiErrors = ref<APIErrors>({
+  messages_status_code: 0,
+  retry_after_seconds: 0,
+  fail_count: 0,
+});
+// The server's current simulation, shown by the Active badge; apiErrors holds
+// unsaved edits.
+const appliedAPIErrors = ref<APIErrors>({ ...apiErrors.value });
+
+// Common statuses for the error simulation select; a value set through the
+// API that is not in the list is added so it still shows.
+const apiErrorStatusOptions = computed(() => {
+  const codes = [400, 401, 403, 429, 500, 502, 503, 504];
+  const current = apiErrors.value.messages_status_code;
+  if (current && !codes.includes(current)) codes.push(current);
+  return codes.sort((a, b) => a - b);
+});
+
 // Section saving state
 const savingEventGeneration = ref(false);
 const savingDomainBehavior = ref(false);
 const savingWebhookDelivery = ref(false);
 const savingAuthentication = ref(false);
 const savingStorage = ref(false);
+const savingAPIErrors = ref(false);
 
 // Reset state
 const domains = ref<Domain[]>([]);
@@ -120,6 +146,10 @@ function applyConfig(config: MockConfig) {
   webhookDelivery.value = { ...config.webhook_delivery };
   authentication.value = { ...config.authentication };
   storage.value = { ...config.storage };
+  if (config.api_errors) {
+    apiErrors.value = { ...config.api_errors };
+    appliedAPIErrors.value = { ...config.api_errors };
+  }
 }
 
 async function fetchConfig() {
@@ -238,6 +268,27 @@ async function saveStorage() {
   }
 }
 
+async function saveAPIErrors() {
+  savingAPIErrors.value = true;
+  error.value = null;
+  try {
+    const config = await api.put<MockConfig>("/mock/config", {
+      api_errors: {
+        messages_status_code: apiErrors.value.messages_status_code,
+        retry_after_seconds: apiErrors.value.retry_after_seconds,
+        fail_count: apiErrors.value.fail_count,
+      },
+    });
+    applyConfig(config);
+    showSuccess("API error simulation saved.");
+  } catch (e: unknown) {
+    const err = e as { message?: string };
+    error.value = err.message || "Failed to save API error simulation";
+  } finally {
+    savingAPIErrors.value = false;
+  }
+}
+
 async function fetchDomains() {
   domainsLoading.value = true;
   try {
@@ -301,12 +352,41 @@ async function resetForDomain() {
   }
 }
 
+// While a counted simulation is active, the server turns it off by itself
+// once the failures are used up, so poll the applied state until it does.
+// The edit fields follow only while they still match the applied state, so
+// unsaved edits are kept.
+let appliedPoll: ReturnType<typeof setInterval> | undefined;
+
+async function refreshAppliedAPIErrors() {
+  try {
+    const config = await api.get<MockConfig>("/mock/config");
+    if (!config.api_errors) return;
+    const applied = appliedAPIErrors.value;
+    const edited = (Object.keys(applied) as (keyof APIErrors)[]).some((k) => apiErrors.value[k] !== applied[k]);
+    appliedAPIErrors.value = { ...config.api_errors };
+    if (!edited) apiErrors.value = { ...config.api_errors };
+  } catch {
+    // Keep the last known state; the next poll tries again.
+  }
+}
+
+watch(appliedAPIErrors, (applied) => {
+  clearInterval(appliedPoll);
+  appliedPoll = undefined;
+  if (applied.messages_status_code && applied.fail_count) {
+    appliedPoll = setInterval(refreshAppliedAPIErrors, 1000);
+  }
+});
+
 // --- Lifecycle ---
 
 onMounted(() => {
   fetchConfig();
   fetchDomains();
 });
+
+onUnmounted(() => clearInterval(appliedPoll));
 </script>
 
 <template>
@@ -490,7 +570,7 @@ onMounted(() => {
           <div class="setting-row">
             <div class="setting-info">
               <label for="webhook-retry-mode">Retry Mode</label>
-              <span class="setting-help">How webhook delivery retries are handled</span>
+              <span class="setting-help">Webhooks answering anything but 200 or 406 are retried up to 6 times (except delivered webhooks, which get one attempt, as on Mailgun): Immediate retries straight away (for tests), Realistic waits Mailgun's 5m, 10m, 15m, 1h, 2h and 4h</span>
             </div>
             <div class="setting-control">
               <select
@@ -532,6 +612,92 @@ onMounted(() => {
             @click="saveWebhookDelivery"
           >
             {{ savingWebhookDelivery ? "Saving..." : "Save Webhook Delivery" }}
+          </button>
+        </div>
+      </div>
+
+      <!-- API Error Simulation -->
+      <div class="card-section">
+        <div class="section-header">
+          <h2>API Error Simulation</h2>
+          <span
+            v-if="appliedAPIErrors.messages_status_code"
+            class="active-badge"
+            data-testid="api-errors-active"
+          >
+            Active: sending answers {{ appliedAPIErrors.messages_status_code }}{{ appliedAPIErrors.fail_count ? ` (${appliedAPIErrors.fail_count} left)` : "" }}
+          </span>
+        </div>
+        <p class="section-description">
+          Makes /messages and /messages.mime answer an error instead of accepting mail, to test a client's retry handling.
+        </p>
+
+        <div class="settings-grid">
+          <div class="setting-row">
+            <div class="setting-info">
+              <label for="api-errors-status">Status Code</label>
+              <span class="setting-help">HTTP status the sending endpoints answer</span>
+            </div>
+            <div class="setting-control">
+              <select
+                id="api-errors-status"
+                v-model.number="apiErrors.messages_status_code"
+                class="select-input"
+              >
+                <option :value="0">
+                  Off
+                </option>
+                <option
+                  v-for="code in apiErrorStatusOptions"
+                  :key="code"
+                  :value="code"
+                >
+                  {{ code }}
+                </option>
+              </select>
+            </div>
+          </div>
+
+          <div class="setting-row">
+            <div class="setting-info">
+              <label for="api-errors-retry-after">Retry-After (s)</label>
+              <span class="setting-help">Retry-After header on the error response (0 = no header)</span>
+            </div>
+            <div class="setting-control">
+              <input
+                id="api-errors-retry-after"
+                v-model.number="apiErrors.retry_after_seconds"
+                type="number"
+                min="0"
+                class="filter-input number-input"
+              >
+            </div>
+          </div>
+
+          <div class="setting-row">
+            <div class="setting-info">
+              <label for="api-errors-fail-count">Fail Count</label>
+              <span class="setting-help">Requests to fail before sending works again (0 = fail every request)</span>
+            </div>
+            <div class="setting-control">
+              <input
+                id="api-errors-fail-count"
+                v-model.number="apiErrors.fail_count"
+                type="number"
+                min="0"
+                class="filter-input number-input"
+              >
+            </div>
+          </div>
+        </div>
+
+        <div class="section-actions">
+          <button
+            class="btn btn-primary"
+            :disabled="savingAPIErrors"
+            @click="saveAPIErrors"
+          >
+            {{ savingAPIErrors ? "Saving..." : "Save API Error Simulation" }}
           </button>
         </div>
       </div>
@@ -787,6 +953,15 @@ onMounted(() => {
 .section-header h2 {
   margin: 0;
   font-size: 1.125rem;
+}
+
+.active-badge {
+  padding: 0.125rem 0.5rem;
+  border-radius: 9999px;
+  font-size: 0.75rem;
+  font-weight: 600;
+  background: var(--color-badge-warning-bg, #fef3c7);
+  color: var(--color-badge-warning-text, #92400e);
 }
 
 .section-description {

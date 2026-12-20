@@ -1,9 +1,7 @@
 package webhook
 
 import (
-	"crypto/hmac"
 	"crypto/rand"
-	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
@@ -389,7 +387,7 @@ func (h *Handlers) V4DeleteWebhook(w http.ResponseWriter, r *http.Request) {
 func (h *Handlers) GetSigningKey(w http.ResponseWriter, r *http.Request) {
 	response.RespondJSON(w, http.StatusOK, map[string]interface{}{
 		"message":          "success",
-		"http_signing_key": h.config.Authentication.SigningKey,
+		"http_signing_key": mock.Snapshot(h.config).Authentication.SigningKey,
 	})
 }
 
@@ -403,7 +401,7 @@ func (h *Handlers) RegenerateSigningKey(w http.ResponseWriter, r *http.Request) 
 	}
 	newKey := "key-" + hex.EncodeToString(randomBytes)
 
-	h.config.Authentication.SigningKey = newKey
+	mock.Update(h.config, func(c *mock.MockConfig) { c.Authentication.SigningKey = newKey })
 
 	response.RespondJSON(w, http.StatusOK, map[string]interface{}{
 		"message":          "success",
@@ -424,17 +422,20 @@ type AccountWebhook struct {
 	Description string
 }
 
-// WebhookDelivery records a webhook delivery attempt.
+// WebhookDelivery records one webhook POST attempt.
 type WebhookDelivery struct {
 	database.BaseModel
 	WebhookURL     string
-	EventType      string
+	EventType      string // webhook name, such as "permanent_fail"
 	EventID        string
+	MessageID      string
 	DomainName     string
-	StatusCode     int
+	StatusCode     int // 0 when the request got no response
 	ResponseTimeMs int
 	Attempt        int
-	Payload        string // JSON payload
+	Payload        string // JSON body that was POSTed
+	ResponseBody   string
+	Error          string // transport error, such as a refused connection or timeout
 }
 
 // generateRandomHex generates n random bytes and returns their hex encoding.
@@ -630,7 +631,7 @@ func (h *Handlers) ListDeliveries(w http.ResponseWriter, r *http.Request) {
 	}
 
 	var deliveries []WebhookDelivery
-	h.db.Order("created_at DESC").Limit(pageSize).Offset(offset).Find(&deliveries)
+	h.db.Order("created_at DESC, attempt DESC").Limit(pageSize).Offset(offset).Find(&deliveries)
 
 	result := make([]map[string]interface{}, 0, len(deliveries))
 	for _, d := range deliveries {
@@ -647,22 +648,26 @@ func (h *Handlers) ListDeliveries(w http.ResponseWriter, r *http.Request) {
 		responseObj := map[string]interface{}{
 			"status_code": d.StatusCode,
 			"headers":     map[string]interface{}{},
-			"body":        "",
+			"body":        d.ResponseBody,
 		}
 
 		result = append(result, map[string]interface{}{
 			"id":               d.ID,
 			"webhook_id":       d.EventID,
+			"event_id":         d.EventID,
 			"url":              d.WebhookURL,
 			"event_type":       d.EventType,
 			"domain":           d.DomainName,
-			"message_id":       d.EventID,
+			"message_id":       d.MessageID,
 			"timestamp":        d.CreatedAt.Unix(),
 			"request":          requestObj,
 			"response":         responseObj,
 			"response_time_ms": d.ResponseTimeMs,
 			"attempt":          d.Attempt,
-			"success":          d.StatusCode >= 200 && d.StatusCode < 300,
+			"error":            d.Error,
+			// Mailgun treats only 200 as success; anything else is retried
+			// (or, for 406, dropped).
+			"success": d.StatusCode == http.StatusOK,
 		})
 	}
 
@@ -684,115 +689,5 @@ func (h *Handlers) ListDeliveries(w http.ResponseWriter, r *http.Request) {
 		"items":       result,
 		"paging":      paging,
 		"total_count": totalCount,
-	})
-}
-
-// messageLookup is a lightweight struct for looking up stored messages.
-type messageLookup struct {
-	StorageKey string
-	DomainName string
-	MessageID  string
-	From       string
-	To         string
-	Subject    string
-}
-
-func (messageLookup) TableName() string { return "stored_messages" }
-
-// TriggerWebhook handles POST /mock/webhooks/trigger
-func (h *Handlers) TriggerWebhook(w http.ResponseWriter, r *http.Request) {
-	var body struct {
-		Domain    string `json:"domain"`
-		EventType string `json:"event_type"`
-		Recipient string `json:"recipient"`
-		MessageID string `json:"message_id"`
-	}
-
-	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
-		response.RespondError(w, http.StatusBadRequest, "Invalid JSON body")
-		return
-	}
-
-	// Look up the stored message
-	var msg messageLookup
-	h.db.Where("message_id = ? AND domain_name = ?", body.MessageID, body.Domain).First(&msg)
-
-	// Find matching webhook URLs
-	urlSet := map[string]bool{}
-
-	// Domain-level webhooks
-	var domainWebhooks []DomainWebhook
-	h.db.Where("domain_name = ? AND event_type = ?", body.Domain, body.EventType).Find(&domainWebhooks)
-	for _, dw := range domainWebhooks {
-		urlSet[dw.URL] = true
-	}
-
-	// Account-level webhooks — find those whose event_types JSON contains the event type
-	var accountWebhooks []AccountWebhook
-	h.db.Find(&accountWebhooks)
-	for _, aw := range accountWebhooks {
-		var eventTypes []string
-		if err := json.Unmarshal([]byte(aw.EventTypes), &eventTypes); err != nil {
-			continue
-		}
-		for _, et := range eventTypes {
-			if et == body.EventType {
-				urlSet[aw.URL] = true
-				break
-			}
-		}
-	}
-
-	// Build signature
-	timestamp := fmt.Sprintf("%d", time.Now().Unix())
-	token := generateRandomHex(25)
-	mac := hmac.New(sha256.New, []byte(h.config.Authentication.SigningKey))
-	mac.Write([]byte(timestamp + token))
-	signature := hex.EncodeToString(mac.Sum(nil))
-
-	// Build the event payload
-	eventID := generateRandomHex(16)
-	payload := map[string]interface{}{
-		"signature": map[string]interface{}{
-			"timestamp": timestamp,
-			"token":     token,
-			"signature": signature,
-		},
-		"event-data": map[string]interface{}{
-			"event":     body.EventType,
-			"timestamp": time.Now().Unix(),
-			"id":        eventID,
-			"recipient": body.Recipient,
-			"message": map[string]interface{}{
-				"headers": map[string]interface{}{
-					"message-id": body.MessageID,
-					"from":       msg.From,
-					"to":         msg.To,
-					"subject":    msg.Subject,
-				},
-			},
-		},
-	}
-
-	payloadJSON, _ := json.Marshal(payload)
-
-	// Create delivery records for each unique URL
-	for url := range urlSet {
-		delivery := WebhookDelivery{
-			WebhookURL:     url,
-			EventType:      body.EventType,
-			EventID:        eventID,
-			DomainName:     body.Domain,
-			StatusCode:     200,
-			ResponseTimeMs: 1,
-			Attempt:        1,
-			Payload:        string(payloadJSON),
-		}
-		h.db.Create(&delivery)
-	}
-
-	response.RespondJSON(w, http.StatusOK, map[string]interface{}{
-		"message":    "Webhook triggered",
-		"deliveries": len(urlSet),
 	})
 }
