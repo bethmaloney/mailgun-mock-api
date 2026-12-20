@@ -22,6 +22,11 @@ func TestSendMessage_SimulatedAPIErrors(t *testing.T) {
 		"text":    "Hello",
 	}
 
+	// The test database is shared, so compare against the count before the
+	// failed sends rather than expecting an empty table.
+	var storedBefore int64
+	db.Table("stored_messages").Count(&storedBefore)
+
 	cfg.APIErrors.MessagesStatusCode = http.StatusTooManyRequests
 	cfg.APIErrors.RetryAfterSeconds = 7
 	cfg.APIErrors.FailCount = 2
@@ -42,9 +47,9 @@ func TestSendMessage_SimulatedAPIErrors(t *testing.T) {
 	}
 
 	var stored int64
-	db.Model(&struct{ ID string }{}).Table("stored_messages").Count(&stored)
-	if stored != 0 {
-		t.Errorf("expected no stored messages after simulated errors, got %d", stored)
+	db.Table("stored_messages").Count(&stored)
+	if stored != storedBefore {
+		t.Errorf("expected no messages stored by simulated errors, got %d new", stored-storedBefore)
 	}
 
 	rec := sendMessage(t, router, domainName, fields)

@@ -111,6 +111,13 @@ export class ApiHelper {
     return res.json();
   }
 
+  /** List recorded webhook delivery attempts, newest first. */
+  async listWebhookDeliveries(): Promise<{ items: { url: string }[] }> {
+    const res = await this.request("GET", "/mock/webhooks/deliveries");
+    if (!res.ok) throw new Error(`listWebhookDeliveries failed: ${res.status} ${await res.text()}`);
+    return res.json();
+  }
+
   /** Create a route. */
   async createRoute(opts: CreateRouteOpts): Promise<Record<string, unknown>> {
     const fields: Record<string, string> = {

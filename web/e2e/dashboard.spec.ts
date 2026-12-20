@@ -186,6 +186,11 @@ test.describe("Dashboard", () => {
       text: "testing webhook deliveries",
     });
 
+    // Delivery runs in the background; wait until the attempt is recorded.
+    await expect
+      .poll(async () => (await api.listWebhookDeliveries()).items.map((d) => d.url))
+      .toContain("http://localhost:9999/test-hook");
+
     await page.goto("/");
     await expect(page.locator("main h1")).toHaveText("Dashboard");
 

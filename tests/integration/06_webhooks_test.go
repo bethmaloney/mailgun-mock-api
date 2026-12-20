@@ -688,15 +688,22 @@ func TestWebhookDelivery(t *testing.T) {
 				} `json:"response"`
 			} `json:"items"`
 		}
-		logResp, err := doRequest("GET", "/mock/webhooks/deliveries?limit=100", nil)
-		if err != nil {
-			t.Fatalf("deliveries: %v", err)
-		}
-		readJSON(t, logResp, &log)
+		// The receiver sees attempt 2 before the mock records it, so poll
+		// the delivery log until both attempts are there.
 		statuses := map[int]int{}
-		for _, d := range log.Items {
-			if d.URL == receiver.URL+"/permanent" {
-				statuses[d.Attempt] = d.Response.StatusCode
+		for deadline := time.Now().Add(5 * time.Second); ; time.Sleep(20 * time.Millisecond) {
+			logResp, err := doRequest("GET", "/mock/webhooks/deliveries?limit=100", nil)
+			if err != nil {
+				t.Fatalf("deliveries: %v", err)
+			}
+			readJSON(t, logResp, &log)
+			for _, d := range log.Items {
+				if d.URL == receiver.URL+"/permanent" {
+					statuses[d.Attempt] = d.Response.StatusCode
+				}
+			}
+			if len(statuses) >= 2 || time.Now().After(deadline) {
+				break
 			}
 		}
 		if statuses[1] != 500 || statuses[2] != 200 {
