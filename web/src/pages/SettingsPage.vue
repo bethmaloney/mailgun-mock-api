@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { ref, computed, onMounted } from "vue";
+import { ref, computed, watch, onMounted, onUnmounted } from "vue";
 import { api } from "@/api/client";
 
 // --- Types ---
@@ -352,12 +352,41 @@ async function resetForDomain() {
   }
 }
 
+// While a counted simulation is active, the server turns it off by itself
+// once the failures are used up, so poll the applied state until it does.
+// The edit fields follow only while they still match the applied state, so
+// unsaved edits are kept.
+let appliedPoll: ReturnType<typeof setInterval> | undefined;
+
+async function refreshAppliedAPIErrors() {
+  try {
+    const config = await api.get<MockConfig>("/mock/config");
+    if (!config.api_errors) return;
+    const applied = appliedAPIErrors.value;
+    const edited = (Object.keys(applied) as (keyof APIErrors)[]).some((k) => apiErrors.value[k] !== applied[k]);
+    appliedAPIErrors.value = { ...config.api_errors };
+    if (!edited) apiErrors.value = { ...config.api_errors };
+  } catch {
+    // Keep the last known state; the next poll tries again.
+  }
+}
+
+watch(appliedAPIErrors, (applied) => {
+  clearInterval(appliedPoll);
+  appliedPoll = undefined;
+  if (applied.messages_status_code && applied.fail_count) {
+    appliedPoll = setInterval(refreshAppliedAPIErrors, 1000);
+  }
+});
+
 // --- Lifecycle ---
 
 onMounted(() => {
   fetchConfig();
   fetchDomains();
 });
+
+onUnmounted(() => clearInterval(appliedPoll));
 </script>
 
 <template>

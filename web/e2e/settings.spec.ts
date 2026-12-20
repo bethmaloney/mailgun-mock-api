@@ -176,10 +176,25 @@ test.describe("Settings Page", () => {
     expect(resp.status()).toBe(429);
     expect(resp.headers()["retry-after"]).toBe("30");
 
+    // Without a reload, the badge and the unedited fields follow the server
+    // as counted failures are used up.
+    await expect(page.getByTestId("api-errors-active")).toHaveText("Active: sending answers 429 (1 left)");
+    await expect(page.locator("#api-errors-fail-count")).toHaveValue("1");
+
     await page.reload();
     await expect(page.locator("#api-errors-status")).toHaveValue("429");
     await expect(page.locator("#api-errors-retry-after")).toHaveValue("30");
     await expect(page.locator("#api-errors-fail-count")).toHaveValue("1");
+
+    // The last counted failure turns simulation off; the badge goes away and
+    // an unsaved edit is kept.
+    await page.locator("#api-errors-retry-after").fill("45");
+    const last = await page.request.post("/v3/api-errors.example.com/messages", {
+      multipart: { from: "a@api-errors.example.com", to: "b@example.com", subject: "x", text: "x" },
+    });
+    expect(last.status()).toBe(429);
+    await expect(page.getByTestId("api-errors-active")).toHaveCount(0);
+    await expect(page.locator("#api-errors-retry-after")).toHaveValue("45");
   });
 
   test("success message auto-hides after ~3 seconds", async ({ page }) => {
