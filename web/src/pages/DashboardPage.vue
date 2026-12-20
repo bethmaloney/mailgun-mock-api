@@ -73,7 +73,12 @@ async function fetchDashboard() {
 const { onMessage } = useWebSocket();
 
 onMessage((msg) => {
-  if (msg.type === "message.new" || msg.type === "event.new" || msg.type === "data.reset") {
+  if (
+    msg.type === "message.new" ||
+    msg.type === "event.new" ||
+    msg.type === "webhook.delivery" ||
+    msg.type === "data.reset"
+  ) {
     fetchDashboard();
   }
 });

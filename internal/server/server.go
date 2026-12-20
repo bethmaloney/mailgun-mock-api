@@ -114,6 +114,7 @@ func New(ctx context.Context, db *gorm.DB, cfg *config.Config, v *auth.Validator
 	h.SetHub(hub)
 	mh.SetHub(hub)
 	eh.SetHub(hub)
+	wd.SetHub(hub)
 
 	// Metrics handlers
 	mtrH := metrics.NewHandlers(db)

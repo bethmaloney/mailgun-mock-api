@@ -185,8 +185,9 @@ type Handlers struct {
 	resetHooks []func()
 }
 
-// OnReset registers a function that ResetAll calls after clearing data, such
-// as cancelling pending webhook retries.
+// OnReset registers a function that ResetAll calls before clearing data, such
+// as cancelling pending webhook retries so they cannot write to the cleared
+// tables.
 func (h *Handlers) OnReset(fn func()) {
 	h.resetHooks = append(h.resetHooks, fn)
 }
@@ -332,6 +333,9 @@ var resetTables = []string{
 
 // ResetAll clears all stored data and resets configuration to defaults.
 func (h *Handlers) ResetAll(w http.ResponseWriter, r *http.Request) {
+	for _, fn := range h.resetHooks {
+		fn()
+	}
 	for _, table := range resetTables {
 		if err := h.db.Exec("DELETE FROM " + table).Error; err != nil {
 			// Skip tables that don't exist (e.g. in test DBs without full migrations).
@@ -344,9 +348,6 @@ func (h *Handlers) ResetAll(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	Update(&h.config, func(c *MockConfig) { *c = defaultConfig() })
-	for _, fn := range h.resetHooks {
-		fn()
-	}
 	response.RespondSuccess(w, "All data has been reset")
 	if h.hub != nil {
 		h.hub.Broadcast <- ws.BroadcastMessage{Type: "data.reset", Data: nil}

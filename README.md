@@ -91,7 +91,7 @@ Every event the mock stores (on send, and from the `/mock/events/{domain}/{deliv
 
 The signature is keyed with the HTTP webhook signing key from `GET /v5/accounts/http_signing_key`, so Mailgun SDK helpers such as mailgun-go's `VerifyWebhookSignature` accept it. Webhook names map to events as on Mailgun: `permanent_fail` and `temporary_fail` receive `"event": "failed"` with `"severity": "permanent"` or `"temporary"`.
 
-Retries follow Mailgun's rules: a 200 is success, a 406 stops delivery, and anything else (including other 2xx codes and connection errors) is retried up to 6 more times. `delivered` webhooks are never retried, as Mailgun documents. `webhook_delivery.webhook_retry_mode` in `/mock/config` picks the timing:
+Retries follow Mailgun's rules: a 200 is success, a 406 stops delivery, and anything else (including other 2xx codes and connection errors) is retried up to 6 more times. Redirects are not followed: a 3xx is recorded and retried like any other status. `delivered` webhooks are never retried, as Mailgun documents. `webhook_delivery.webhook_retry_mode` in `/mock/config` picks the timing:
 
 | Mode | Retries |
 |---|---|

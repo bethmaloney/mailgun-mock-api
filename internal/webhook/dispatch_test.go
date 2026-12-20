@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/bethmaloney/mailgun-mock-api/internal/mock"
+	ws "github.com/bethmaloney/mailgun-mock-api/internal/websocket"
 )
 
 // ---------------------------------------------------------------------------
@@ -290,6 +291,83 @@ func TestDispatch_DeliveredIsNotRetried(t *testing.T) {
 
 	if got := len(recv.byPath("/hook")); got != 1 {
 		t.Errorf("expected exactly 1 POST for a failing delivered webhook, got %d", got)
+	}
+}
+
+// A redirect is not followed: Mailgun counts only 200 and 406 as final, so
+// the 302 is recorded and retried, and the redirect target is never called.
+func TestDispatch_RedirectIsRecordedAndRetried(t *testing.T) {
+	router, _, wd, _ := setupDelivery(t)
+	var mu sync.Mutex
+	hits := map[string]int{}
+	recv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		hits[r.URL.Path]++
+		first := r.URL.Path == "/hook" && hits["/hook"] == 1
+		mu.Unlock()
+		if first {
+			http.Redirect(w, r, "/moved", http.StatusFound)
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer recv.Close()
+	createAccountWebhook(t, router, recv.URL+"/hook", []string{"accepted"}, "")
+
+	sendDeliveryTestMessage(t, router)
+	wd.Wait()
+
+	mu.Lock()
+	defer mu.Unlock()
+	if hits["/hook"] != 2 || hits["/moved"] != 0 {
+		t.Fatalf("expected 2 POSTs to /hook and none to /moved, got %v", hits)
+	}
+	statuses := map[float64]interface{}{}
+	for _, d := range listDeliveries(t, router) {
+		resp, _ := d["response"].(map[string]interface{})
+		statuses[d["attempt"].(float64)] = resp["status_code"]
+	}
+	if statuses[1] != float64(302) || statuses[2] != float64(200) {
+		t.Errorf("expected attempts 1=302 and 2=200, got %v", statuses)
+	}
+}
+
+// Each recorded attempt notifies the dashboard, including background retries
+// that finish after the send request has returned.
+func TestDispatch_NotifiesDashboardOfEachAttempt(t *testing.T) {
+	router, _, wd, _ := setupDelivery(t)
+	hub := ws.NewHub()
+	wd.SetHub(hub)
+	attempts := make(chan float64, 10)
+	stop := make(chan struct{})
+	defer close(stop)
+	go func() {
+		for {
+			select {
+			case msg := <-hub.Broadcast:
+				if data, ok := msg.Data.(map[string]interface{}); ok && msg.Type == "webhook.delivery" {
+					attempts <- float64(data["attempt"].(int))
+				}
+			case <-stop:
+				return
+			}
+		}
+	}()
+	recv := newWebhookReceiver(t, http.StatusInternalServerError, http.StatusOK)
+	createAccountWebhook(t, router, recv.URL+"/hook", []string{"accepted"}, "")
+
+	sendDeliveryTestMessage(t, router)
+	wd.Wait()
+
+	for _, want := range []float64{1, 2} {
+		select {
+		case got := <-attempts:
+			if got != want {
+				t.Errorf("expected a notification for attempt %v, got %v", want, got)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatalf("no webhook.delivery notification for attempt %v", want)
+		}
 	}
 }
 

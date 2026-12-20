@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/bethmaloney/mailgun-mock-api/internal/mock"
+	ws "github.com/bethmaloney/mailgun-mock-api/internal/websocket"
 	"gorm.io/gorm"
 )
 
@@ -34,8 +35,12 @@ type Dispatcher struct {
 	db     *gorm.DB
 	config *mock.MockConfig
 	client *http.Client
+	hub    *ws.Hub
 
-	mu     sync.Mutex
+	// mu guards ctx and cancel. Recording a delivery holds the read lock, so
+	// CancelPending waits for in-progress inserts and no attempt from before
+	// a reset can record a row after it.
+	mu     sync.RWMutex
 	ctx    context.Context
 	cancel context.CancelFunc
 	wg     sync.WaitGroup
@@ -45,7 +50,18 @@ type Dispatcher struct {
 // signs payloads with config's HTTP signing key.
 func NewDispatcher(db *gorm.DB, config *mock.MockConfig) *Dispatcher {
 	ctx, cancel := context.WithCancel(context.Background())
-	return &Dispatcher{db: db, config: config, client: &http.Client{}, ctx: ctx, cancel: cancel}
+	client := &http.Client{
+		// Mailgun counts only 200 and 406 as final, so a redirect is recorded
+		// and retried like any other status instead of being followed.
+		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+	}
+	return &Dispatcher{db: db, config: config, client: client, ctx: ctx, cancel: cancel}
+}
+
+// SetHub sets the WebSocket hub told about each recorded delivery attempt,
+// so the dashboard can refresh when a background delivery finishes.
+func (d *Dispatcher) SetHub(hub *ws.Hub) {
+	d.hub = hub
 }
 
 // CancelPending stops every in-flight delivery and pending retry. The mock
@@ -141,13 +157,15 @@ func (d *Dispatcher) dispatch(domainName, webhookName, messageID string, eventDa
 	if d == nil {
 		return []AttemptResult{}
 	}
+	// Take the context before looking up URLs, so a reset in between cancels
+	// this dispatch rather than letting it post to the old URLs.
+	d.mu.RLock()
+	ctx := d.ctx
+	d.mu.RUnlock()
 	urls := d.MatchingURLs(domainName, webhookName)
 	results := make([]AttemptResult, len(urls))
 
 	eventID, _ := eventData["id"].(string)
-	d.mu.Lock()
-	ctx := d.ctx
-	d.mu.Unlock()
 
 	var first sync.WaitGroup
 	for i, u := range urls {
@@ -255,8 +273,14 @@ func (d *Dispatcher) attempt(ctx context.Context, url, domainName, webhookName, 
 
 	// A reset may have cleared the tables while this request was in flight;
 	// don't write a row that belongs to the old data.
-	if ctx.Err() == nil {
-		d.db.Create(&delivery)
+	d.mu.RLock()
+	recorded := ctx.Err() == nil && d.db.Create(&delivery).Error == nil
+	d.mu.RUnlock()
+	if recorded && d.hub != nil {
+		d.hub.Broadcast <- ws.BroadcastMessage{
+			Type: "webhook.delivery",
+			Data: map[string]interface{}{"id": delivery.ID, "url": url, "event_type": webhookName, "attempt": attempt},
+		}
 	}
 	return AttemptResult{URL: url, StatusCode: delivery.StatusCode, Error: delivery.Error}
 }
