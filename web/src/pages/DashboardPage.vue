@@ -57,16 +57,22 @@ function deliveryRows(deliveries: WebhookDelivery[]): Record<string, unknown>[] 
   }));
 }
 
+// Notifications can start overlapping refreshes; only the latest request's
+// response is shown, so a slow older one cannot replace newer data.
+let latestRequest = 0;
+
 async function fetchDashboard() {
+  const request = ++latestRequest;
   loading.value = true;
   error.value = null;
   try {
-    data.value = await api.get<DashboardData>("/mock/dashboard");
+    const result = await api.get<DashboardData>("/mock/dashboard");
+    if (request === latestRequest) data.value = result;
   } catch (e: unknown) {
     const err = e as { message?: string };
-    error.value = err.message || "Failed to load dashboard data";
+    if (request === latestRequest) error.value = err.message || "Failed to load dashboard data";
   } finally {
-    loading.value = false;
+    if (request === latestRequest) loading.value = false;
   }
 }
 
