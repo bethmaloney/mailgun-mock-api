@@ -216,9 +216,26 @@ func TestGetConfig_DefaultValues(t *testing.T) {
 		}
 	})
 
-	t.Run("contains exactly five top-level keys", func(t *testing.T) {
-		if len(config) != 5 {
-			t.Errorf("expected 5 top-level keys, got %d", len(config))
+	t.Run("contains api_errors section with simulation off", func(t *testing.T) {
+		raw, ok := config["api_errors"]
+		if !ok {
+			t.Fatal("response missing api_errors key")
+		}
+		var ae map[string]int
+		if err := json.Unmarshal(raw, &ae); err != nil {
+			t.Fatalf("failed to decode api_errors: %v", err)
+		}
+		want := map[string]int{"messages_status_code": 0, "retry_after_seconds": 0, "fail_count": 0}
+		for k, v := range want {
+			if got, ok := ae[k]; !ok || got != v {
+				t.Errorf("expected api_errors.%s=%d, got %v (present=%v)", k, v, got, ok)
+			}
+		}
+	})
+
+	t.Run("contains exactly six top-level keys", func(t *testing.T) {
+		if len(config) != 6 {
+			t.Errorf("expected 6 top-level keys, got %d", len(config))
 		}
 	})
 }
@@ -718,4 +735,56 @@ func TestResetAll_ResetsConfig(t *testing.T) {
 	if eg.AutoDeliver != true {
 		t.Errorf("expected auto_deliver=true (default) after reset, got %v", eg.AutoDeliver)
 	}
+}
+
+func TestUpdateConfig_APIErrors(t *testing.T) {
+	db := setupTestDB(t)
+	h := mock.NewHandlers(db, nil)
+	router := setupRouter(h)
+
+	put := func(body string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(http.MethodPut, "/mock/config", bytes.NewBufferString(body))
+		req.Header.Set("Content-Type", "application/json")
+		rec := httptest.NewRecorder()
+		router.ServeHTTP(rec, req)
+		return rec
+	}
+
+	t.Run("accepts an error status with Retry-After and a fail count", func(t *testing.T) {
+		rec := put(`{"api_errors": {"messages_status_code": 429, "retry_after_seconds": 30, "fail_count": 2}}`)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("expected 200, got %d: %s", rec.Code, rec.Body.String())
+		}
+		got := h.Config().APIErrors
+		if got.MessagesStatusCode != 429 || got.RetryAfterSeconds != 30 || got.FailCount != 2 {
+			t.Errorf("expected 429/30/2, got %+v", got)
+		}
+	})
+
+	for _, body := range []string{
+		`{"api_errors": {"messages_status_code": 200}}`,
+		`{"api_errors": {"messages_status_code": 600}}`,
+		`{"api_errors": {"retry_after_seconds": -1}}`,
+	} {
+		t.Run("rejects "+body, func(t *testing.T) {
+			before := h.Config().APIErrors
+			rec := put(body)
+			if rec.Code != http.StatusBadRequest {
+				t.Errorf("expected 400, got %d: %s", rec.Code, rec.Body.String())
+			}
+			if h.Config().APIErrors != before {
+				t.Errorf("expected api_errors unchanged after a rejected update, got %+v", h.Config().APIErrors)
+			}
+		})
+	}
+
+	t.Run("status code 0 turns simulation off", func(t *testing.T) {
+		rec := put(`{"api_errors": {"messages_status_code": 0}}`)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("expected 200, got %d: %s", rec.Code, rec.Body.String())
+		}
+		if h.Config().APIErrors.MessagesStatusCode != 0 {
+			t.Errorf("expected simulation off, got %+v", h.Config().APIErrors)
+		}
+	})
 }

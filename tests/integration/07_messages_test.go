@@ -1402,3 +1402,37 @@ func TestMessages(t *testing.T) {
 		reporter.Record("Messages", "ClearQueue", "HTTP", !t.Failed(), "")
 	})
 }
+
+// TestMessagesSimulatedErrors checks that api_errors makes /messages answer
+// the configured status so SDK retry handling can be tested.
+func TestMessagesSimulatedErrors(t *testing.T) {
+	resetServer(t)
+	defer resetServer(t)
+
+	const domain = "api-errors.example.com"
+	resp, err := doFormRequest("POST", "/v4/domains", map[string]string{"name": domain})
+	if err != nil {
+		t.Fatalf("setup: create domain: %v", err)
+	}
+	resp.Body.Close()
+
+	resp, err = doRequest("PUT", "/mock/config", map[string]interface{}{
+		"api_errors": map[string]int{"messages_status_code": 429, "retry_after_seconds": 3, "fail_count": 1},
+	})
+	if err != nil {
+		t.Fatalf("set api_errors: %v", err)
+	}
+	assertStatus(t, resp, http.StatusOK)
+	resp.Body.Close()
+
+	mg := newMailgunClient()
+	msg := mailgun.NewMessage(domain, "a@"+domain, "hi", "hi", "b@example.com")
+	_, err = mg.Send(context.Background(), msg)
+	if mailgun.GetStatusFromErr(err) != http.StatusTooManyRequests {
+		t.Fatalf("expected the SDK to see 429, got %v", err)
+	}
+	if _, err := mg.Send(context.Background(), msg); err != nil {
+		t.Errorf("expected the next send to succeed after fail_count ran out, got %v", err)
+	}
+	reporter.Record("Messages", "SimulatedAPIErrors", "SDK", !t.Failed(), "")
+}

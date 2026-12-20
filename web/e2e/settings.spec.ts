@@ -14,6 +14,7 @@ test.describe("Settings Page", () => {
     await expect(page.getByRole("heading", { name: "Webhook Delivery" })).toBeVisible();
     await expect(page.getByRole("heading", { name: "Authentication" })).toBeVisible();
     await expect(page.getByRole("heading", { name: "Storage" })).toBeVisible();
+    await expect(page.getByRole("heading", { name: "API Error Simulation" })).toBeVisible();
     await expect(page.getByRole("heading", { name: "Data Reset" })).toBeVisible();
 
     // Verify default values are populated
@@ -149,6 +150,34 @@ test.describe("Settings Page", () => {
     await expect(page.locator("#store-attachments")).toBeChecked();
     await expect(page.locator("#max-messages")).toHaveValue("1000");
     await expect(page.locator("#max-events")).toHaveValue("5000");
+  });
+
+  test("API Error Simulation — save settings and sends fail", async ({ page, api }) => {
+    await api.createDomain("api-errors.example.com");
+    await page.goto("/settings");
+    await expect(page.getByRole("heading", { name: "API Error Simulation" })).toBeVisible();
+    await expect(page.locator("#api-errors-status")).toHaveValue("0");
+    await expect(page.getByTestId("api-errors-active")).toHaveCount(0);
+
+    await page.locator("#api-errors-status").selectOption("429");
+    await page.locator("#api-errors-retry-after").fill("30");
+    await page.locator("#api-errors-fail-count").fill("2");
+    await page.getByRole("button", { name: "Save API Error Simulation" }).click();
+
+    await expect(page.locator(".success")).toContainText("API error simulation saved");
+    await expect(page.getByTestId("api-errors-active")).toHaveText("Active: sending answers 429 (2 left)");
+
+    // The sending endpoint now answers 429 with Retry-After.
+    const resp = await page.request.post("/v3/api-errors.example.com/messages", {
+      multipart: { from: "a@api-errors.example.com", to: "b@example.com", subject: "x", text: "x" },
+    });
+    expect(resp.status()).toBe(429);
+    expect(resp.headers()["retry-after"]).toBe("30");
+
+    await page.reload();
+    await expect(page.locator("#api-errors-status")).toHaveValue("429");
+    await expect(page.locator("#api-errors-retry-after")).toHaveValue("30");
+    await expect(page.locator("#api-errors-fail-count")).toHaveValue("1");
   });
 
   test("success message auto-hides after ~3 seconds", async ({ page }) => {

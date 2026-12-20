@@ -121,6 +121,21 @@ The mock triggers (`/mock/webhooks/trigger` and `/mock/events/...`) answer only 
 
 With `authentication.auth_mode` set to `managed_keys`, the mock accepts keys issued on the API Keys page and keys created with `POST /v1/keys` (unless disabled or expired). A domain sending key (`role=sending` with `domain_name`) can only `POST /v3/{its domain}/messages` and `/messages.mime`; every other call gets 401, as on Mailgun.
 
+### Simulating API errors
+
+Set `api_errors` in `/mock/config` (or use **Settings → API Error Simulation** in the UI) to make `/messages` and `/messages.mime` answer an error instead of accepting mail:
+
+```bash
+curl -X PUT http://localhost:8025/mock/config -H 'Content-Type: application/json' \
+  -d '{"api_errors": {"messages_status_code": 429, "retry_after_seconds": 30, "fail_count": 2}}'
+```
+
+| Field | Meaning |
+|---|---|
+| `messages_status_code` | Status to answer, 400 to 599, such as 429, 500 or 503. `0` turns simulation off. |
+| `retry_after_seconds` | Adds a `Retry-After` header when greater than 0. |
+| `fail_count` | Number of requests to fail before sending works again. `0` fails every request until you turn it off. |
+
 ## Development
 
 Commands are run via [`just`](https://github.com/casey/just). Run `just` with no args to list all recipes.

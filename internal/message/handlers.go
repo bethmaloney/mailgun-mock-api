@@ -126,6 +126,9 @@ func generateMessageID(domainName string) (string, string) {
 
 // SendMessage handles POST /v3/{domain_name}/messages.
 func (h *Handlers) SendMessage(w http.ResponseWriter, r *http.Request) {
+	if mock.SimulatedAPIError(w, h.config) {
+		return
+	}
 	domainName := chi.URLParam(r, "domain_name")
 
 	// Verify domain exists

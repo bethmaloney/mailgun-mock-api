@@ -5,7 +5,9 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"strconv"
 	"strings"
+	"sync"
 
 	"github.com/bethmaloney/mailgun-mock-api/internal/config"
 	"github.com/bethmaloney/mailgun-mock-api/internal/response"
@@ -45,6 +47,22 @@ type WebhookDeliveryConfig struct {
 	WebhookTimeoutMs int    `json:"webhook_timeout_ms"`
 }
 
+// APIErrorsConfig makes the sending endpoints (/messages and /messages.mime)
+// answer an error instead of accepting the message, so clients' retry
+// handling can be tested.
+type APIErrorsConfig struct {
+	// MessagesStatusCode is the HTTP status to answer, such as 429, 500 or
+	// 503. 0 turns error simulation off.
+	MessagesStatusCode int `json:"messages_status_code"`
+	// RetryAfterSeconds sets a Retry-After header on the error response when
+	// greater than 0.
+	RetryAfterSeconds int `json:"retry_after_seconds"`
+	// FailCount limits how many send requests fail. Each simulated error
+	// decrements it, and sending succeeds again once it reaches 0. A value of
+	// 0 means every request fails while MessagesStatusCode is set.
+	FailCount int `json:"fail_count"`
+}
+
 // AuthenticationConfig holds authentication settings.
 type AuthenticationConfig struct {
 	AuthMode   string `json:"auth_mode"`
@@ -65,12 +83,52 @@ type MockConfig struct {
 	WebhookDelivery WebhookDeliveryConfig `json:"webhook_delivery"`
 	Authentication  AuthenticationConfig  `json:"authentication"`
 	Storage         StorageConfig         `json:"storage"`
+	APIErrors       APIErrorsConfig       `json:"api_errors"`
 }
 
 // AccountID is the mock's primary account ID. Mailgun includes it as
 // account.id in event and webhook payloads; events for a subaccount's domain
 // carry the subaccount ID instead.
 const AccountID = "5f0c7a2e9b1d4c3a8e6f1b2d"
+
+// apiErrorsMu guards the FailCount decrement in SimulatedAPIError.
+var apiErrorsMu sync.Mutex
+
+// SimulatedAPIError writes the configured API error response and returns
+// true when error simulation is on for the sending endpoints. Handlers call
+// it before doing any work.
+func SimulatedAPIError(w http.ResponseWriter, cfg *MockConfig) bool {
+	if cfg == nil {
+		return false
+	}
+	apiErrorsMu.Lock()
+	ae := &cfg.APIErrors
+	status := ae.MessagesStatusCode
+	if status == 0 {
+		apiErrorsMu.Unlock()
+		return false
+	}
+	retryAfter := ae.RetryAfterSeconds
+	if ae.FailCount > 0 {
+		ae.FailCount--
+		if ae.FailCount == 0 {
+			// Last simulated failure: switch simulation off so the next
+			// request succeeds.
+			ae.MessagesStatusCode = 0
+		}
+	}
+	apiErrorsMu.Unlock()
+
+	if retryAfter > 0 {
+		w.Header().Set("Retry-After", strconv.Itoa(retryAfter))
+	}
+	msg := http.StatusText(status)
+	if msg == "" {
+		msg = "Simulated error"
+	}
+	response.RespondError(w, status, msg)
+	return true
+}
 
 // defaultConfig returns a MockConfig initialized with default values.
 func defaultConfig() MockConfig {
@@ -98,6 +156,7 @@ func defaultConfig() MockConfig {
 			MaxMessages:          0,
 			MaxEvents:            0,
 		},
+		APIErrors: APIErrorsConfig{},
 	}
 }
 
@@ -195,6 +254,26 @@ func (h *Handlers) UpdateConfig(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
+	if raw, ok := incoming["api_errors"]; ok {
+		apiErrorsMu.Lock()
+		next := h.config.APIErrors
+		err := mergeJSON(raw, &next)
+		if err == nil && next.MessagesStatusCode != 0 && (next.MessagesStatusCode < 400 || next.MessagesStatusCode > 599) {
+			err = fmt.Errorf("messages_status_code must be 0 or between 400 and 599")
+		}
+		if err == nil && (next.RetryAfterSeconds < 0 || next.FailCount < 0) {
+			err = fmt.Errorf("retry_after_seconds and fail_count must not be negative")
+		}
+		if err == nil {
+			h.config.APIErrors = next
+		}
+		apiErrorsMu.Unlock()
+		if err != nil {
+			response.RespondError(w, http.StatusBadRequest, fmt.Sprintf("Invalid api_errors: %v", err))
+			return
+		}
+	}
+
 	response.RespondJSON(w, http.StatusOK, h.config)
 }
 
