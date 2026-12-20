@@ -66,6 +66,14 @@ func (e *Event) BeforeCreate(tx *gorm.DB) error {
 	return nil
 }
 
+// AfterFind trims the blank padding PostgreSQL adds when it stores the
+// 22-character ID in BaseModel's char(36) column, so listed IDs match the
+// ones sent in webhooks.
+func (e *Event) AfterFind(tx *gorm.DB) error {
+	e.ID = strings.TrimRight(e.ID, " ")
+	return nil
+}
+
 // MessageInfo carries the stored-message fields that every event for a
 // recipient copies.
 type MessageInfo struct {

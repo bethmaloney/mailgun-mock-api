@@ -1696,6 +1696,23 @@ func TestEventIDsAreMailgunStyle(t *testing.T) {
 			t.Errorf("expected a 22-character base64url id, got %q", item.ID)
 		}
 	}
+
+	// PostgreSQL returns the ID blank-padded to BaseModel's char(36); the
+	// listed ID must still be the 22-character one sent in webhooks.
+	if err := db.Exec("UPDATE events SET id = id || ?", strings.Repeat(" ", 14)).Error; err != nil {
+		t.Fatalf("failed to pad event ids: %v", err)
+	}
+	rec = getEvents(t, router, domainName, nil)
+	var padded eventsResponse
+	decodeJSON(t, rec, &padded)
+	if len(padded.Items) != len(resp.Items) {
+		t.Fatalf("expected %d events after padding, got %d", len(resp.Items), len(padded.Items))
+	}
+	for _, item := range padded.Items {
+		if len(item.ID) != 22 {
+			t.Errorf("expected padding trimmed from a stored id, got %q", item.ID)
+		}
+	}
 }
 
 // Events carry domain.name and account.id; a subaccount's domain reports the
