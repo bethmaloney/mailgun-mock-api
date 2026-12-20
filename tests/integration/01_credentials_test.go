@@ -7,6 +7,7 @@ import (
 	"testing"
 
 	"github.com/mailgun/mailgun-go/v5"
+	"github.com/mailgun/mailgun-go/v5/events"
 	"github.com/mailgun/mailgun-go/v5/mtypes"
 )
 
@@ -483,4 +484,62 @@ func TestCredentials(t *testing.T) {
 
 		reporter.Record("Credentials", "ListCredentials_Empty", "HTTP", !t.Failed(), "")
 	})
+}
+
+// TestDomainSendingKeys checks that in managed_keys mode a domain sending key
+// created through the SDK can send for its own domain and nothing else.
+func TestDomainSendingKeys(t *testing.T) {
+	resetServer(t)
+	defer resetServer(t) // back to accept_any for later sections
+
+	for _, d := range []string{"keys-own.example.com", "keys-other.example.com"} {
+		resp, err := doFormRequest("POST", "/v4/domains", map[string]string{"name": d})
+		if err != nil {
+			t.Fatalf("setup: create domain: %v", err)
+		}
+		resp.Body.Close()
+	}
+
+	ctx := context.Background()
+	key, err := newMailgunClient().CreateAPIKey(ctx, "sending", &mailgun.CreateAPIKeyOptions{
+		Kind:       "domain",
+		DomainName: "keys-own.example.com",
+	})
+	if err != nil {
+		t.Fatalf("CreateAPIKey: %v", err)
+	}
+
+	resp, err := doRequest("PUT", "/mock/config", map[string]interface{}{
+		"authentication": map[string]string{"auth_mode": "managed_keys"},
+	})
+	if err != nil {
+		t.Fatalf("set managed_keys: %v", err)
+	}
+	assertStatus(t, resp, http.StatusOK)
+	resp.Body.Close()
+
+	mg := mailgun.NewMailgun(key.Secret)
+	mg.SetAPIBase(baseURL)
+
+	t.Run("sends for its own domain", func(t *testing.T) {
+		msg := mailgun.NewMessage("keys-own.example.com", "a@keys-own.example.com", "hi", "hi", "b@example.com")
+		if _, err := mg.Send(ctx, msg); err != nil {
+			t.Errorf("expected send to succeed, got %v", err)
+		}
+	})
+
+	t.Run("gets 401 for another domain and other endpoints", func(t *testing.T) {
+		msg := mailgun.NewMessage("keys-other.example.com", "a@keys-other.example.com", "hi", "hi", "b@example.com")
+		_, err := mg.Send(ctx, msg)
+		if mailgun.GetStatusFromErr(err) != http.StatusUnauthorized {
+			t.Errorf("expected 401 sending for another domain, got %v", err)
+		}
+		it := mg.ListEvents("keys-own.example.com", nil)
+		var page []events.Event
+		it.Next(ctx, &page)
+		if mailgun.GetStatusFromErr(it.Err()) != http.StatusUnauthorized {
+			t.Errorf("expected 401 listing events, got %v", it.Err())
+		}
+	})
+	reporter.Record("Credentials", "DomainSendingKeyScope", "SDK", !t.Failed(), "")
 }
