@@ -194,7 +194,7 @@ func (d *Dispatcher) deliver(ctx context.Context, url, domainName, webhookName, 
 		}
 
 		var wait time.Duration
-		if d.config.WebhookDelivery.WebhookRetryMode == "realistic" {
+		if mock.Snapshot(d.config).WebhookDelivery.WebhookRetryMode == "realistic" {
 			wait = RealisticRetrySchedule[attempt-1]
 		}
 		if wait > 0 {
@@ -211,12 +211,13 @@ func (d *Dispatcher) deliver(ctx context.Context, url, domainName, webhookName, 
 
 // attempt makes one signed POST and records it.
 func (d *Dispatcher) attempt(ctx context.Context, url, domainName, webhookName, messageID, eventID string, eventData map[string]interface{}, attempt int) AttemptResult {
+	cfg := mock.Snapshot(d.config)
 	body, _ := json.Marshal(map[string]interface{}{
-		"signature":  Sign(d.config.Authentication.SigningKey, time.Now()),
+		"signature":  Sign(cfg.Authentication.SigningKey, time.Now()),
 		"event-data": eventData,
 	})
 
-	timeout := time.Duration(d.config.WebhookDelivery.WebhookTimeoutMs) * time.Millisecond
+	timeout := time.Duration(cfg.WebhookDelivery.WebhookTimeoutMs) * time.Millisecond
 	if timeout <= 0 {
 		timeout = 5 * time.Second
 	}

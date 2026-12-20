@@ -91,8 +91,24 @@ type MockConfig struct {
 // carry the subaccount ID instead.
 const AccountID = "5f0c7a2e9b1d4c3a8e6f1b2d"
 
-// apiErrorsMu guards the FailCount decrement in SimulatedAPIError.
-var apiErrorsMu sync.Mutex
+// configMu guards MockConfig fields that change while the mock is serving:
+// config updates and resets, the API-error countdown in SimulatedAPIError,
+// signing-key rotation, and the background webhook deliveries that read them.
+var configMu sync.Mutex
+
+// Snapshot returns a copy of cfg taken under the config lock.
+func Snapshot(cfg *MockConfig) MockConfig {
+	configMu.Lock()
+	defer configMu.Unlock()
+	return *cfg
+}
+
+// Update changes cfg under the config lock.
+func Update(cfg *MockConfig, fn func(*MockConfig)) {
+	configMu.Lock()
+	defer configMu.Unlock()
+	fn(cfg)
+}
 
 // SimulatedAPIError writes the configured API error response and returns
 // true when error simulation is on for the sending endpoints. Handlers call
@@ -101,11 +117,11 @@ func SimulatedAPIError(w http.ResponseWriter, cfg *MockConfig) bool {
 	if cfg == nil {
 		return false
 	}
-	apiErrorsMu.Lock()
+	configMu.Lock()
 	ae := &cfg.APIErrors
 	status := ae.MessagesStatusCode
 	if status == 0 {
-		apiErrorsMu.Unlock()
+		configMu.Unlock()
 		return false
 	}
 	retryAfter := ae.RetryAfterSeconds
@@ -117,7 +133,7 @@ func SimulatedAPIError(w http.ResponseWriter, cfg *MockConfig) bool {
 			ae.MessagesStatusCode = 0
 		}
 	}
-	apiErrorsMu.Unlock()
+	configMu.Unlock()
 
 	if retryAfter > 0 {
 		w.Header().Set("Retry-After", strconv.Itoa(retryAfter))
@@ -199,7 +215,7 @@ func (h *Handlers) Config() *MockConfig {
 
 // GetConfig returns the current mock configuration as JSON.
 func (h *Handlers) GetConfig(w http.ResponseWriter, r *http.Request) {
-	response.RespondJSON(w, http.StatusOK, h.config)
+	response.RespondJSON(w, http.StatusOK, Snapshot(&h.config))
 }
 
 // UpdateConfig applies a partial update to the mock configuration.
@@ -223,39 +239,38 @@ func (h *Handlers) UpdateConfig(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// For each section present in the incoming request, merge it into the current config.
-	if raw, ok := incoming["event_generation"]; ok {
-		if err := mergeJSON(raw, &h.config.EventGeneration); err != nil {
-			response.RespondError(w, http.StatusBadRequest, fmt.Sprintf("Invalid event_generation: %v", err))
-			return
-		}
+	configMu.Lock()
+	err = h.applyConfigUpdate(incoming)
+	snapshot := h.config
+	configMu.Unlock()
+	if err != nil {
+		response.RespondError(w, http.StatusBadRequest, err.Error())
+		return
 	}
-	if raw, ok := incoming["domain_behavior"]; ok {
-		if err := mergeJSON(raw, &h.config.DomainBehavior); err != nil {
-			response.RespondError(w, http.StatusBadRequest, fmt.Sprintf("Invalid domain_behavior: %v", err))
-			return
-		}
+	response.RespondJSON(w, http.StatusOK, snapshot)
+}
+
+// applyConfigUpdate merges each section present in incoming into the current
+// config. The caller holds configMu.
+func (h *Handlers) applyConfigUpdate(incoming map[string]json.RawMessage) error {
+	sections := []struct {
+		name   string
+		target interface{}
+	}{
+		{"event_generation", &h.config.EventGeneration},
+		{"domain_behavior", &h.config.DomainBehavior},
+		{"webhook_delivery", &h.config.WebhookDelivery},
+		{"authentication", &h.config.Authentication},
+		{"storage", &h.config.Storage},
 	}
-	if raw, ok := incoming["webhook_delivery"]; ok {
-		if err := mergeJSON(raw, &h.config.WebhookDelivery); err != nil {
-			response.RespondError(w, http.StatusBadRequest, fmt.Sprintf("Invalid webhook_delivery: %v", err))
-			return
-		}
-	}
-	if raw, ok := incoming["authentication"]; ok {
-		if err := mergeJSON(raw, &h.config.Authentication); err != nil {
-			response.RespondError(w, http.StatusBadRequest, fmt.Sprintf("Invalid authentication: %v", err))
-			return
-		}
-	}
-	if raw, ok := incoming["storage"]; ok {
-		if err := mergeJSON(raw, &h.config.Storage); err != nil {
-			response.RespondError(w, http.StatusBadRequest, fmt.Sprintf("Invalid storage: %v", err))
-			return
+	for _, sec := range sections {
+		if raw, ok := incoming[sec.name]; ok {
+			if err := mergeJSON(raw, sec.target); err != nil {
+				return fmt.Errorf("Invalid %s: %v", sec.name, err)
+			}
 		}
 	}
 	if raw, ok := incoming["api_errors"]; ok {
-		apiErrorsMu.Lock()
 		next := h.config.APIErrors
 		err := mergeJSON(raw, &next)
 		if err == nil && next.MessagesStatusCode != 0 && (next.MessagesStatusCode < 400 || next.MessagesStatusCode > 599) {
@@ -264,17 +279,12 @@ func (h *Handlers) UpdateConfig(w http.ResponseWriter, r *http.Request) {
 		if err == nil && (next.RetryAfterSeconds < 0 || next.FailCount < 0) {
 			err = fmt.Errorf("retry_after_seconds and fail_count must not be negative")
 		}
-		if err == nil {
-			h.config.APIErrors = next
-		}
-		apiErrorsMu.Unlock()
 		if err != nil {
-			response.RespondError(w, http.StatusBadRequest, fmt.Sprintf("Invalid api_errors: %v", err))
-			return
+			return fmt.Errorf("Invalid api_errors: %v", err)
 		}
+		h.config.APIErrors = next
 	}
-
-	response.RespondJSON(w, http.StatusOK, h.config)
+	return nil
 }
 
 // mergeJSON unmarshals raw JSON on top of an existing struct, overwriting only
@@ -333,7 +343,7 @@ func (h *Handlers) ResetAll(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	h.config = defaultConfig()
+	Update(&h.config, func(c *MockConfig) { *c = defaultConfig() })
 	for _, fn := range h.resetHooks {
 		fn()
 	}

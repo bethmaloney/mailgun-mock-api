@@ -387,7 +387,7 @@ func (h *Handlers) V4DeleteWebhook(w http.ResponseWriter, r *http.Request) {
 func (h *Handlers) GetSigningKey(w http.ResponseWriter, r *http.Request) {
 	response.RespondJSON(w, http.StatusOK, map[string]interface{}{
 		"message":          "success",
-		"http_signing_key": h.config.Authentication.SigningKey,
+		"http_signing_key": mock.Snapshot(h.config).Authentication.SigningKey,
 	})
 }
 
@@ -401,7 +401,7 @@ func (h *Handlers) RegenerateSigningKey(w http.ResponseWriter, r *http.Request) 
 	}
 	newKey := "key-" + hex.EncodeToString(randomBytes)
 
-	h.config.Authentication.SigningKey = newKey
+	mock.Update(h.config, func(c *mock.MockConfig) { c.Authentication.SigningKey = newKey })
 
 	response.RespondJSON(w, http.StatusOK, map[string]interface{}{
 		"message":          "success",
