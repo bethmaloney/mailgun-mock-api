@@ -37,9 +37,9 @@ type Dispatcher struct {
 	client *http.Client
 	hub    *ws.Hub
 
-	// mu guards ctx and cancel. Recording a delivery holds the read lock, so
-	// CancelPending waits for in-progress inserts and no attempt from before
-	// a reset can record a row after it.
+	// mu guards ctx and cancel. Starting a dispatch and recording a delivery
+	// hold the read lock, so Reset waits for both, and neither can mix the
+	// state from before a reset with the state after it.
 	mu     sync.RWMutex
 	ctx    context.Context
 	cancel context.CancelFunc
@@ -64,13 +64,15 @@ func (d *Dispatcher) SetHub(hub *ws.Hub) {
 	d.hub = hub
 }
 
-// CancelPending stops every in-flight delivery and pending retry. The mock
-// calls it on /mock/reset so old retries do not reappear after a reset.
-func (d *Dispatcher) CancelPending() {
+// Reset stops every in-flight delivery and pending retry, then runs clearData
+// (the mock's /mock/reset data clearing) before any new dispatch can start, so
+// no dispatch pairs the new context with webhook URLs clearData is about to delete.
+func (d *Dispatcher) Reset(clearData func() error) error {
 	d.mu.Lock()
+	defer d.mu.Unlock()
 	d.cancel()
 	d.ctx, d.cancel = context.WithCancel(context.Background())
-	d.mu.Unlock()
+	return clearData()
 }
 
 // Wait blocks until every delivery started so far, including retries, has
@@ -157,12 +159,12 @@ func (d *Dispatcher) dispatch(domainName, webhookName, messageID string, eventDa
 	if d == nil {
 		return []AttemptResult{}
 	}
-	// Take the context before looking up URLs, so a reset in between cancels
-	// this dispatch rather than letting it post to the old URLs.
+	// Take the context and the URLs under one read lock, so a reset either
+	// cancels this dispatch or runs before it reads the URLs.
 	d.mu.RLock()
 	ctx := d.ctx
-	d.mu.RUnlock()
 	urls := d.MatchingURLs(domainName, webhookName)
+	d.mu.RUnlock()
 	results := make([]AttemptResult, len(urls))
 
 	eventID, _ := eventData["id"].(string)

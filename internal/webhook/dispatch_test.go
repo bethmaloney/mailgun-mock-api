@@ -419,11 +419,39 @@ func TestDispatch_RealisticModeWaitsAndResetCancels(t *testing.T) {
 
 	done := make(chan struct{})
 	go func() { wd.Wait(); close(done) }()
-	wd.CancelPending()
+	if err := wd.Reset(func() error { return nil }); err != nil {
+		t.Fatalf("Reset: %v", err)
+	}
 	select {
 	case <-done:
 	case <-time.After(5 * time.Second):
 		t.Fatal("pending retry was not cancelled")
+	}
+}
+
+// A dispatch that starts while a reset is clearing data waits for it, so it
+// sees the cleared subscriptions instead of posting to the old URLs with the
+// post-reset context.
+func TestDispatch_DuringResetDoesNotUseOldURLs(t *testing.T) {
+	router, db, wd, _ := setupDelivery(t)
+	recv := newWebhookReceiver(t)
+	createAccountWebhook(t, router, recv.URL+"/hook", []string{"accepted"}, "")
+
+	dispatched := make(chan int)
+	err := wd.Reset(func() error {
+		go func() { dispatched <- wd.Dispatch(testDomain, "accepted", "", map[string]interface{}{"id": "evt"}) }()
+		time.Sleep(100 * time.Millisecond) // let an unguarded dispatch read the URLs
+		return db.Exec("DELETE FROM account_webhooks").Error
+	})
+	if err != nil {
+		t.Fatalf("Reset: %v", err)
+	}
+	if n := <-dispatched; n != 0 {
+		t.Errorf("expected the dispatch to find no URLs after the reset, got %d", n)
+	}
+	wd.Wait()
+	if got := len(recv.byPath("/hook")); got != 0 {
+		t.Errorf("expected no POSTs to a URL deleted by the reset, got %d", got)
 	}
 }
 

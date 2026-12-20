@@ -95,7 +95,7 @@ func New(ctx context.Context, db *gorm.DB, cfg *config.Config, v *auth.Validator
 	// webhook URLs. A reset cancels pending retries.
 	wd := webhook.NewDispatcher(db, h.Config())
 	eh.SetDispatcher(wd)
-	h.OnReset(wd.CancelPending)
+	h.OnReset(wd.Reset)
 
 	// Route handlers
 	rth := route.NewHandlers(db)

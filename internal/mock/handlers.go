@@ -182,14 +182,15 @@ type Handlers struct {
 	config     MockConfig
 	hub        *ws.Hub
 	cfg        *config.Config
-	resetHooks []func()
+	resetGuard func(clearData func() error) error
 }
 
-// OnReset registers a function that ResetAll calls before clearing data, such
-// as cancelling pending webhook retries so they cannot write to the cleared
-// tables.
-func (h *Handlers) OnReset(fn func()) {
-	h.resetHooks = append(h.resetHooks, fn)
+// OnReset sets a function that ResetAll runs its data clearing through: guard
+// must call clearData once and return its error. The webhook dispatcher uses it to
+// cancel deliveries and hold off new ones until the old webhook subscriptions
+// are deleted.
+func (h *Handlers) OnReset(guard func(clearData func() error) error) {
+	h.resetGuard = guard
 }
 
 // SetHub sets the WebSocket hub used for broadcasting events.
@@ -333,19 +334,27 @@ var resetTables = []string{
 
 // ResetAll clears all stored data and resets configuration to defaults.
 func (h *Handlers) ResetAll(w http.ResponseWriter, r *http.Request) {
-	for _, fn := range h.resetHooks {
-		fn()
-	}
-	for _, table := range resetTables {
-		if err := h.db.Exec("DELETE FROM " + table).Error; err != nil {
-			// Skip tables that don't exist (e.g. in test DBs without full migrations).
-			if strings.Contains(err.Error(), "no such table") {
-				continue
+	clearData := func() error {
+		for _, table := range resetTables {
+			if err := h.db.Exec("DELETE FROM " + table).Error; err != nil {
+				// Skip tables that don't exist (e.g. in test DBs without full migrations).
+				if strings.Contains(err.Error(), "no such table") {
+					continue
+				}
+				return fmt.Errorf("failed to clear table %s: %v", table, err)
 			}
-			response.RespondError(w, http.StatusInternalServerError,
-				fmt.Sprintf("failed to clear table %s: %v", table, err))
-			return
 		}
+		return nil
+	}
+	var err error
+	if h.resetGuard != nil {
+		err = h.resetGuard(clearData)
+	} else {
+		err = clearData()
+	}
+	if err != nil {
+		response.RespondError(w, http.StatusInternalServerError, err.Error())
+		return
 	}
 	Update(&h.config, func(c *MockConfig) { *c = defaultConfig() })
 	response.RespondSuccess(w, "All data has been reset")
