@@ -162,6 +162,8 @@ test.describe("Settings Page", () => {
     await page.locator("#api-errors-status").selectOption("429");
     await page.locator("#api-errors-retry-after").fill("30");
     await page.locator("#api-errors-fail-count").fill("2");
+    // The badge shows what the server applies, not unsaved edits.
+    await expect(page.getByTestId("api-errors-active")).toHaveCount(0);
     await page.getByRole("button", { name: "Save API Error Simulation" }).click();
 
     await expect(page.locator(".success")).toContainText("API error simulation saved");

@@ -101,6 +101,9 @@ const apiErrors = ref<APIErrors>({
   retry_after_seconds: 0,
   fail_count: 0,
 });
+// The server's current simulation, shown by the Active badge; apiErrors holds
+// unsaved edits.
+const appliedAPIErrors = ref<APIErrors>({ ...apiErrors.value });
 
 // Common statuses for the error simulation select; a value set through the
 // API that is not in the list is added so it still shows.
@@ -143,7 +146,10 @@ function applyConfig(config: MockConfig) {
   webhookDelivery.value = { ...config.webhook_delivery };
   authentication.value = { ...config.authentication };
   storage.value = { ...config.storage };
-  if (config.api_errors) apiErrors.value = { ...config.api_errors };
+  if (config.api_errors) {
+    apiErrors.value = { ...config.api_errors };
+    appliedAPIErrors.value = { ...config.api_errors };
+  }
 }
 
 async function fetchConfig() {
@@ -535,7 +541,7 @@ onMounted(() => {
           <div class="setting-row">
             <div class="setting-info">
               <label for="webhook-retry-mode">Retry Mode</label>
-              <span class="setting-help">Webhooks answering anything but 200 or 406 are retried up to 6 times: Immediate retries straight away (for tests), Realistic waits Mailgun's 5m, 10m, 15m, 1h, 2h and 4h</span>
+              <span class="setting-help">Webhooks answering anything but 200 or 406 are retried up to 6 times (except delivered webhooks, which get one attempt, as on Mailgun): Immediate retries straight away (for tests), Realistic waits Mailgun's 5m, 10m, 15m, 1h, 2h and 4h</span>
             </div>
             <div class="setting-control">
               <select
@@ -586,11 +592,11 @@ onMounted(() => {
         <div class="section-header">
           <h2>API Error Simulation</h2>
           <span
-            v-if="apiErrors.messages_status_code"
+            v-if="appliedAPIErrors.messages_status_code"
             class="active-badge"
             data-testid="api-errors-active"
           >
-            Active: sending answers {{ apiErrors.messages_status_code }}{{ apiErrors.fail_count ? ` (${apiErrors.fail_count} left)` : "" }}
+            Active: sending answers {{ appliedAPIErrors.messages_status_code }}{{ appliedAPIErrors.fail_count ? ` (${appliedAPIErrors.fail_count} left)` : "" }}
           </span>
         </div>
         <p class="section-description">
