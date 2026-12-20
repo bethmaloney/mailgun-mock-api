@@ -1,7 +1,10 @@
 package event
 
 import (
+	"crypto/rand"
+	"encoding/hex"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"strings"
 	"time"
@@ -60,8 +63,21 @@ func (h *Handlers) isAllowlisted(domainName, recipientAddress string) bool {
 }
 
 // ---------------------------------------------------------------------------
-// Shared trigger helper
+// Shared trigger helpers
 // ---------------------------------------------------------------------------
+
+// findMessage looks up a stored message on domainName by its storage key or
+// its Message-Id, with or without angle brackets. The storage key is the
+// Message-Id without brackets, so all three forms find the same message.
+func (h *Handlers) findMessage(domainName, id string) (messageLookup, bool) {
+	key := strings.TrimSuffix(strings.TrimPrefix(strings.TrimSpace(id), "<"), ">")
+	var msg messageLookup
+	if key == "" {
+		return msg, false
+	}
+	err := h.db.Where("domain_name = ? AND storage_key = ?", domainName, key).First(&msg).Error
+	return msg, err == nil
+}
 
 // triggerLookup extracts URL params, verifies the domain exists, and looks up
 // the stored message. It returns the domain name and message lookup on success,
@@ -77,9 +93,8 @@ func (h *Handlers) triggerLookup(w http.ResponseWriter, r *http.Request) (string
 		return "", messageLookup{}, false
 	}
 
-	// Look up the stored message by storage key and domain
-	var msg messageLookup
-	if err := h.db.Where("storage_key = ? AND domain_name = ?", messageID, domainName).First(&msg).Error; err != nil {
+	msg, ok := h.findMessage(domainName, messageID)
+	if !ok {
 		response.RespondError(w, http.StatusNotFound, "Message not found")
 		return "", messageLookup{}, false
 	}
@@ -87,51 +102,47 @@ func (h *Handlers) triggerLookup(w http.ResponseWriter, r *http.Request) (string
 	return domainName, msg, true
 }
 
-// createAndSaveEvent builds an Event from the common fields, marshals the
-// payload, saves to the database, and writes the JSON response.
-func (h *Handlers) createAndSaveEvent(w http.ResponseWriter, ev Event, payload map[string]interface{}, domainName string) {
-	payloadJSON, _ := json.Marshal(payload)
-	ev.Payload = string(payloadJSON)
-
-	if err := h.db.Create(&ev).Error; err != nil {
-		response.RespondError(w, http.StatusInternalServerError, "Failed to create event")
-		return
-	}
-
-	h.broadcastEventNew(domainName, ev.EventType)
-
-	response.RespondJSON(w, http.StatusOK, map[string]interface{}{
-		"message":  "Event created",
-		"event_id": ev.ID,
-	})
+// triggerRequest is the optional JSON body of the mock event triggers.
+type triggerRequest struct {
+	Recipient string `json:"recipient"` // which recipient; defaults to the first one
+	Severity  string `json:"severity"`  // fail only: "permanent" (default) or "temporary"
+	Reason    string `json:"reason"`    // fail only
+	URL       string `json:"url"`       // click only
 }
 
-// firstRecipient returns the first comma-separated recipient from the To field.
-func firstRecipient(to string) string {
-	parts := strings.SplitN(to, ",", 2)
-	if len(parts) > 0 {
-		return strings.TrimSpace(parts[0])
+// parseTriggerRequest decodes the optional trigger body. An empty or invalid
+// body leaves every field at its default.
+func parseTriggerRequest(r *http.Request) triggerRequest {
+	var req triggerRequest
+	if r.Body != nil {
+		_ = json.NewDecoder(r.Body).Decode(&req)
 	}
-	return to
+	return req
 }
 
-// buildBaseEvent creates an Event struct populated with common fields from the
-// message lookup.
-func buildBaseEvent(domainName string, msg messageLookup, eventType, logLevel string) Event {
-	recipient := firstRecipient(msg.To)
-	return Event{
-		DomainName:      domainName,
-		EventType:       eventType,
-		Timestamp:       float64(time.Now().UnixMicro()) / 1e6,
-		LogLevel:        logLevel,
-		MessageID:       msg.MessageID,
-		StorageKey:      msg.StorageKey,
-		Recipient:       recipient,
-		RecipientDomain: extractDomain(recipient),
-		Tags:            msg.Tags,
-		UserVariables:   msg.CustomVariables,
-		From:            msg.From,
-		Subject:         msg.Subject,
+// triggerRecipient returns the bare address the trigger applies to: the one
+// requested, or the message's first recipient.
+func triggerRecipient(msg messageLookup, requested string) string {
+	if requested != "" {
+		return BareAddress(requested)
+	}
+	if recipients := ParseRecipients(msg.To); len(recipients) > 0 {
+		return recipients[0]
+	}
+	return ""
+}
+
+// messageInfo converts a stored message lookup into the fields events copy.
+func (msg messageLookup) info(domainName string) MessageInfo {
+	return MessageInfo{
+		DomainName:    domainName,
+		MessageID:     msg.MessageID,
+		StorageKey:    msg.StorageKey,
+		From:          msg.From,
+		To:            msg.To,
+		Subject:       msg.Subject,
+		Tags:          msg.Tags,
+		UserVariables: msg.CustomVariables,
 	}
 }
 
@@ -166,6 +177,106 @@ func addClientInfoAndGeo(payload map[string]interface{}) {
 	}
 }
 
+// buildTriggeredEvent builds the event and payload for a simulated event,
+// named by its webhook name (accepted, delivered, permanent_fail,
+// temporary_fail, opened, clicked, unsubscribed or complained). The mock
+// event triggers store it; /mock/webhooks/trigger only sends it.
+func buildTriggeredEvent(webhookName string, msg MessageInfo, recipient string, req triggerRequest) (Event, map[string]interface{}) {
+	var ev Event
+	var payload map[string]interface{}
+
+	switch webhookName {
+	case "accepted":
+		ev = newRecipientEvent(msg, recipient, "accepted", "info")
+		payload = buildEventPayload(ev, msg.DomainName)
+
+	case "delivered":
+		ev = newRecipientEvent(msg, recipient, "delivered", "info")
+		payload = buildEventPayload(ev, msg.DomainName)
+		payload["method"] = "http"
+		payload["delivery-status"] = deliveredStatus()
+
+	case "permanent_fail", "temporary_fail":
+		temporary := webhookName == "temporary_fail"
+		logLevel, severity, reason := "error", "permanent", "bounce"
+		if temporary {
+			logLevel, severity, reason = "warn", "temporary", "generic"
+		}
+		if req.Reason != "" {
+			reason = req.Reason
+		}
+		ev = newRecipientEvent(msg, recipient, "failed", logLevel)
+		ev.Severity = severity
+		ev.Reason = reason
+		payload = buildEventPayload(ev, msg.DomainName)
+		if temporary {
+			payload["delivery-status"] = map[string]interface{}{
+				"code":          421,
+				"attempt-no":    1,
+				"message":       "421 Try again later",
+				"description":   "",
+				"enhanced-code": "4.2.1",
+				"mx-host":       "mock-mx.example.com",
+				"bounce-type":   "soft",
+				"retry-seconds": 600,
+			}
+		} else {
+			payload["delivery-status"] = map[string]interface{}{
+				"code":          550,
+				"attempt-no":    1,
+				"message":       "550 5.1.1 Mailbox does not exist",
+				"description":   "",
+				"enhanced-code": "5.1.1",
+				"mx-host":       "mock-mx.example.com",
+				"bounce-type":   "hard",
+			}
+		}
+
+	case "opened":
+		ev = newRecipientEvent(msg, recipient, "opened", "info")
+		payload = buildMinimalPayload(ev, msg.DomainName)
+		addClientInfoAndGeo(payload)
+
+	case "clicked":
+		ev = newRecipientEvent(msg, recipient, "clicked", "info")
+		payload = buildMinimalPayload(ev, msg.DomainName)
+		addClientInfoAndGeo(payload)
+		url := req.URL
+		if url == "" {
+			url = "http://example.com"
+		}
+		payload["url"] = url
+
+	case "unsubscribed":
+		ev = newRecipientEvent(msg, recipient, "unsubscribed", "warn")
+		payload = buildMinimalPayload(ev, msg.DomainName)
+		addClientInfoAndGeo(payload)
+
+	case "complained":
+		ev = newRecipientEvent(msg, recipient, "complained", "warn")
+		// Standard payload with full message (including headers)
+		payload = buildEventPayload(ev, msg.DomainName)
+	}
+	return ev, payload
+}
+
+// triggerAndRespond builds, stores, and sends a simulated event, then writes
+// the trigger response once the first POST to each webhook has finished. It
+// returns the stored event and whether it succeeded.
+func (h *Handlers) triggerAndRespond(w http.ResponseWriter, webhookName, domainName string, msg messageLookup, req triggerRequest) (Event, bool) {
+	recipient := triggerRecipient(msg, req.Recipient)
+	ev, payload := buildTriggeredEvent(webhookName, msg.info(domainName), recipient, req)
+	if err := h.storeEvent(&ev, payload, true); err != nil {
+		response.RespondError(w, http.StatusInternalServerError, "Failed to create event")
+		return ev, false
+	}
+	response.RespondJSON(w, http.StatusOK, map[string]interface{}{
+		"message":  "Event created",
+		"event_id": ev.ID,
+	})
+	return ev, true
+}
+
 // ---------------------------------------------------------------------------
 // TriggerDeliver — POST /mock/events/{domain}/deliver/{message_id}
 // ---------------------------------------------------------------------------
@@ -175,24 +286,7 @@ func (h *Handlers) TriggerDeliver(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-
-	ev := buildBaseEvent(domainName, msg, "delivered", "info")
-
-	payload := buildEventPayload(ev, domainName)
-	payload["method"] = "http"
-	payload["delivery-status"] = map[string]interface{}{
-		"code":                 250,
-		"attempt-no":           1,
-		"message":              "OK",
-		"description":          "",
-		"mx-host":              "mock-mx.example.com",
-		"session-seconds":      0.1,
-		"tls":                  true,
-		"certificate-verified": true,
-		"utf8":                 true,
-	}
-
-	h.createAndSaveEvent(w, ev, payload, domainName)
+	h.triggerAndRespond(w, "delivered", domainName, msg, parseTriggerRequest(r))
 }
 
 // ---------------------------------------------------------------------------
@@ -205,70 +299,28 @@ func (h *Handlers) TriggerFail(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Parse optional body for severity and reason
-	type failRequest struct {
-		Severity string `json:"severity"`
-		Reason   string `json:"reason"`
-	}
-	var req failRequest
-	if r.Body != nil {
-		_ = json.NewDecoder(r.Body).Decode(&req)
-	}
-	if req.Severity == "" {
-		req.Severity = "permanent"
-	}
-	if req.Reason == "" {
-		req.Reason = "bounce"
-	}
-
-	logLevel := "error"
+	req := parseTriggerRequest(r)
+	webhookName := "permanent_fail"
 	if req.Severity == "temporary" {
-		logLevel = "warn"
+		webhookName = "temporary_fail"
 	}
 
-	ev := buildBaseEvent(domainName, msg, "failed", logLevel)
-	ev.Severity = req.Severity
-	ev.Reason = req.Reason
-
-	payload := buildEventPayload(ev, domainName)
-
-	// Build delivery-status based on severity
-	code := 550
-	bounceType := "hard"
-	statusMessage := "550 5.1.1 Mailbox does not exist"
-	enhancedCode := "5.1.1"
-	if req.Severity == "temporary" {
-		code = 421
-		bounceType = "soft"
-		statusMessage = "421 Try again later"
-		enhancedCode = "4.2.1"
+	ev, ok := h.triggerAndRespond(w, webhookName, domainName, msg, req)
+	if !ok {
+		return
 	}
-	payload["delivery-status"] = map[string]interface{}{
-		"code":          code,
-		"attempt-no":    1,
-		"message":       statusMessage,
-		"description":   "",
-		"enhanced-code": enhancedCode,
-		"mx-host":       "mock-mx.example.com",
-		"bounce-type":   bounceType,
-	}
-
-	h.createAndSaveEvent(w, ev, payload, domainName)
 
 	// Auto-create bounce entry for permanent failures (unless allowlisted)
-	if req.Severity == "permanent" {
-		recipient := firstRecipient(msg.To)
-		if !h.isAllowlisted(domainName, recipient) {
-			h.db.Clauses(clause.OnConflict{
-				Columns:   []clause.Column{{Name: "domain_name"}, {Name: "address"}},
-				DoUpdates: clause.AssignmentColumns([]string{"code", "error", "updated_at"}),
-			}).Create(&bounceLookup{
-				DomainName: domainName,
-				Address:    recipient,
-				Code:       "550",
-				Error:      "Bounced",
-			})
-		}
+	if ev.Severity == "permanent" && !h.isAllowlisted(domainName, ev.Recipient) {
+		h.db.Clauses(clause.OnConflict{
+			Columns:   []clause.Column{{Name: "domain_name"}, {Name: "address"}},
+			DoUpdates: clause.AssignmentColumns([]string{"code", "error", "updated_at"}),
+		}).Create(&bounceLookup{
+			DomainName: domainName,
+			Address:    ev.Recipient,
+			Code:       "550",
+			Error:      "Bounced",
+		})
 	}
 }
 
@@ -281,13 +333,7 @@ func (h *Handlers) TriggerOpen(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-
-	ev := buildBaseEvent(domainName, msg, "opened", "info")
-
-	payload := buildMinimalPayload(ev, domainName)
-	addClientInfoAndGeo(payload)
-
-	h.createAndSaveEvent(w, ev, payload, domainName)
+	h.triggerAndRespond(w, "opened", domainName, msg, parseTriggerRequest(r))
 }
 
 // ---------------------------------------------------------------------------
@@ -299,26 +345,7 @@ func (h *Handlers) TriggerClick(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-
-	// Parse optional body for URL
-	type clickRequest struct {
-		URL string `json:"url"`
-	}
-	var req clickRequest
-	if r.Body != nil {
-		_ = json.NewDecoder(r.Body).Decode(&req)
-	}
-	if req.URL == "" {
-		req.URL = "http://example.com"
-	}
-
-	ev := buildBaseEvent(domainName, msg, "clicked", "info")
-
-	payload := buildMinimalPayload(ev, domainName)
-	addClientInfoAndGeo(payload)
-	payload["url"] = req.URL
-
-	h.createAndSaveEvent(w, ev, payload, domainName)
+	h.triggerAndRespond(w, "clicked", domainName, msg, parseTriggerRequest(r))
 }
 
 // ---------------------------------------------------------------------------
@@ -330,13 +357,7 @@ func (h *Handlers) TriggerUnsubscribe(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-
-	ev := buildBaseEvent(domainName, msg, "unsubscribed", "warn")
-
-	payload := buildMinimalPayload(ev, domainName)
-	addClientInfoAndGeo(payload)
-
-	h.createAndSaveEvent(w, ev, payload, domainName)
+	h.triggerAndRespond(w, "unsubscribed", domainName, msg, parseTriggerRequest(r))
 }
 
 // ---------------------------------------------------------------------------
@@ -349,35 +370,110 @@ func (h *Handlers) TriggerComplain(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	ev := buildBaseEvent(domainName, msg, "complained", "warn")
-
-	// Standard payload with full message (including headers)
-	payload := buildEventPayload(ev, domainName)
-
-	// Ensure message has full headers (from, to, subject)
-	payload["message"] = map[string]interface{}{
-		"headers": map[string]interface{}{
-			"to":         ev.Recipient,
-			"message-id": ev.MessageID,
-			"from":       ev.From,
-			"subject":    ev.Subject,
-		},
-		"attachments": []interface{}{},
-		"recipients":  []string{ev.Recipient},
-		"size":        0,
+	ev, ok := h.triggerAndRespond(w, "complained", domainName, msg, parseTriggerRequest(r))
+	if !ok {
+		return
 	}
 
-	h.createAndSaveEvent(w, ev, payload, domainName)
-
 	// Auto-create complaint entry (allowlist does NOT prevent this)
-	recipient := firstRecipient(msg.To)
 	h.db.Clauses(clause.OnConflict{
 		Columns:   []clause.Column{{Name: "domain_name"}, {Name: "address"}},
 		DoUpdates: clause.AssignmentColumns([]string{"count", "updated_at"}),
 	}).Create(&complaintLookup{
 		DomainName: domainName,
-		Address:    recipient,
+		Address:    ev.Recipient,
 		Count:      1,
 	})
 }
 
+// ---------------------------------------------------------------------------
+// TriggerWebhook — POST /mock/webhooks/trigger
+// ---------------------------------------------------------------------------
+
+// webhookNames are the webhooks Mailgun lets you register.
+var webhookNames = map[string]bool{
+	"accepted": true, "delivered": true, "opened": true, "clicked": true,
+	"unsubscribed": true, "complained": true, "permanent_fail": true, "temporary_fail": true,
+}
+
+// TriggerWebhook sends a simulated event to the webhooks subscribed to
+// event_type (a webhook name such as "permanent_fail") without storing an
+// event or changing suppressions. The payload is built exactly like the
+// stored events from /mock/events/{domain}/...
+func (h *Handlers) TriggerWebhook(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		Domain    string `json:"domain"`
+		EventType string `json:"event_type"`
+		Recipient string `json:"recipient"`
+		MessageID string `json:"message_id"`
+		Severity  string `json:"severity"`
+		Reason    string `json:"reason"`
+		URL       string `json:"url"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+		response.RespondError(w, http.StatusBadRequest, "Invalid JSON body")
+		return
+	}
+
+	webhookName := body.EventType
+	// Accept the event name "failed" too, using severity to pick the webhook.
+	if webhookName == "failed" {
+		webhookName = WebhookName("failed", body.Severity)
+	}
+	if !webhookNames[webhookName] {
+		response.RespondError(w, http.StatusBadRequest, "Invalid event_type: "+body.EventType)
+		return
+	}
+
+	var dl domainLookup
+	if err := h.db.Where("name = ?", body.Domain).First(&dl).Error; err != nil {
+		response.RespondError(w, http.StatusNotFound, "Domain not found")
+		return
+	}
+	// Without a message_id, send a sample message's payload, like the test
+	// button on Mailgun's webhook page. A message_id that is not found is an
+	// error rather than a payload with empty headers.
+	var info MessageInfo
+	var recipient string
+	if body.MessageID == "" {
+		recipient = BareAddress(body.Recipient)
+		if recipient == "" {
+			recipient = "recipient@example.com"
+		}
+		random := make([]byte, 8)
+		_, _ = rand.Read(random)
+		storageKey := fmt.Sprintf("%d.%s@%s", time.Now().Unix(), hex.EncodeToString(random), body.Domain)
+		info = MessageInfo{
+			DomainName:    body.Domain,
+			MessageID:     "<" + storageKey + ">",
+			StorageKey:    storageKey,
+			From:          "postmaster@" + body.Domain,
+			To:            recipient,
+			Subject:       "Test webhook",
+			Tags:          "[]",
+			UserVariables: "{}",
+		}
+	} else {
+		msg, ok := h.findMessage(body.Domain, body.MessageID)
+		if !ok {
+			response.RespondError(w, http.StatusNotFound, "Message not found")
+			return
+		}
+		info = msg.info(body.Domain)
+		recipient = triggerRecipient(msg, body.Recipient)
+	}
+
+	req := triggerRequest{Recipient: body.Recipient, Reason: body.Reason, URL: body.URL}
+	ev, payload := buildTriggeredEvent(webhookName, info, recipient, req)
+	ev.ID = NewEventID()
+	h.completePayload(&ev, payload)
+
+	results := h.dispatcher.DispatchAndWait(body.Domain, webhookName, ev.MessageID, payload)
+
+	response.RespondJSON(w, http.StatusOK, map[string]interface{}{
+		"message":    "Webhook triggered",
+		"deliveries": len(results),
+		"event_id":   ev.ID,
+		"results":    results,
+	})
+}

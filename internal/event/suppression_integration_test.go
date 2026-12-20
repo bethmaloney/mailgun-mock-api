@@ -1188,3 +1188,39 @@ func TestSuppressionIntegration_MessageStillAccepted(t *testing.T) {
 		t.Errorf("expected message %q, got %q", "Queued. Thank you.", resp["message"])
 	}
 }
+
+// Suppression lists hold bare addresses, so a recipient written with a
+// display name must still match them, and a fail trigger bounces the bare
+// address.
+func TestSuppressionIntegration_DisplayNameRecipient(t *testing.T) {
+	db := setupTestDBWithSuppressions(t)
+	cfg := defaultConfig()
+	cfg.EventGeneration.AutoDeliver = false
+	router := setupSuppressionRouter(db, cfg)
+
+	domainName := "supptest-display.example.com"
+	createTestDomain(t, router, domainName)
+	addBounce(t, router, domainName, "bounced@example.com", "550", "Mailbox not found")
+
+	sendMessageHelper(t, router, domainName, defaultMessageFields(
+		"sender@supptest-display.example.com", `"Old Customer" <bounced@example.com>`, "Suppressed",
+	))
+	failed := findRawEventByTypeAndRecipient(getAllEvents(t, router, domainName), "failed", "bounced@example.com")
+	if failed == nil || failed["reason"] != "suppress-bounce" {
+		t.Fatalf("expected a suppress-bounce failed event for the bare address, got %v", failed)
+	}
+
+	_, storageKey := sendMessageHelper(t, router, domainName, defaultMessageFields(
+		"sender@supptest-display.example.com", `"Priya Nair" <ruth@example.test>`, "Will bounce",
+	))
+	triggerURL := fmt.Sprintf("/mock/events/%s/fail/%s", domainName, storageKey)
+	req := httptest.NewRequest(http.MethodPost, triggerURL, nil)
+	rec := httptest.NewRecorder()
+	router.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("fail trigger failed: %d %s", rec.Code, rec.Body.String())
+	}
+	if _, found := getBounceForAddress(t, router, domainName, "ruth@example.test"); !found {
+		t.Error("expected the bare address ruth@example.test in the bounce list")
+	}
+}

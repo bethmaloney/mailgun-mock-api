@@ -68,13 +68,58 @@ docker run -p 9090:9090 -e PORT=9090 -v mailgun-data:/data ghcr.io/bethmaloney/m
 | Messages | Accept messages via API, validate payload, store for inspection |
 | Domains | Domain CRUD, controllable verification status, DNS records |
 | Events & Logs | Generate realistic events for sent messages, event polling |
-| Webhooks | Register webhooks, deliver event payloads, simulate events |
+| Webhooks | Register webhooks; POST signed event payloads to them with Mailgun's retry rules; simulate events |
 | Suppressions | Bounces, complaints, unsubscribes, allowlist — full CRUD |
 | Templates | Template CRUD, versioning, variable rendering |
 | Tags | Store tags on messages, return alongside stats |
 | Mailing Lists | List and member CRUD, bulk operations |
 | Routes | Inbound route management |
 | Web UI | Inspect messages, view events, manage suppressions |
+
+## Mailgun behaviour the mock reproduces
+
+### Webhooks are really sent
+
+Every event the mock stores (on send, and from the `/mock/events/{domain}/{deliver|fail|open|click|unsubscribe|complain}/{message_id}` triggers) is POSTed as JSON to each matching domain-level (`/v3` or `/v4` domain webhooks) and account-level (`/v1/webhooks`) URL. A URL registered at both levels is called once. The body has Mailgun's shape:
+
+```json
+{
+  "signature": { "timestamp": "1770920772", "token": "<50 random hex chars>", "signature": "<hex HMAC-SHA256 of timestamp+token>" },
+  "event-data": { "event": "failed", "severity": "permanent", "id": "2kFItcrLQuKTdp-Ia2Xr7w", "recipient": "ruth@example.test", ... }
+}
+```
+
+The signature is keyed with the HTTP webhook signing key from `GET /v5/accounts/http_signing_key`, so Mailgun SDK helpers such as mailgun-go's `VerifyWebhookSignature` accept it. Webhook names map to events as on Mailgun: `permanent_fail` and `temporary_fail` receive `"event": "failed"` with `"severity": "permanent"` or `"temporary"`.
+
+Retries follow Mailgun's rules: a 200 is success, a 406 stops delivery, and anything else (including other 2xx codes and connection errors) is retried up to 6 more times. `delivered` webhooks are never retried, as Mailgun documents. `webhook_delivery.webhook_retry_mode` in `/mock/config` picks the timing:
+
+| Mode | Retries |
+|---|---|
+| `immediate` (default) | straight away, so tests can exercise retries without waiting |
+| `realistic` | after 5 m, 10 m, 15 m, 1 h, 2 h and 4 h, like Mailgun (pending retries are lost on restart and cancelled by `/mock/reset`) |
+
+`webhook_delivery.webhook_timeout_ms` sets the per-request timeout. Every attempt, with its real status code (0 when there was no response), response body, error and response time, is listed at `GET /mock/webhooks/deliveries`.
+
+`POST /mock/webhooks/trigger` sends one webhook without storing an event:
+
+```bash
+curl -X POST http://localhost:8025/mock/webhooks/trigger -H 'Content-Type: application/json' \
+  -d '{"domain":"mg.example.com","event_type":"permanent_fail","message_id":"<20260101.abc@mg.example.com>"}'
+```
+
+`event_type` is a webhook name. `message_id` may be the Message-Id with or without angle brackets, or the storage key; an unknown one is a 404. Without `message_id`, the trigger sends a sample message, like the test button on Mailgun's webhook page. Optional fields are `recipient` (defaults to the message's first recipient), `reason` and `url` (for `clicked`). The payload is built exactly like the stored events, including the message's `v:` variables in `user-variables`.
+
+The mock triggers (`/mock/webhooks/trigger` and `/mock/events/...`) answer only after the first POST to each webhook URL, so a test can check its webhook handler as soon as the trigger returns; `/mock/webhooks/trigger` also returns each URL's first `status_code`. Retries continue in the background. Events from sending mail are delivered in the background, as on Mailgun. The `/mock/events/...` triggers take the same optional `recipient`, plus `severity` and `reason` for `fail`.
+
+### Event payloads
+
+- `recipient`, `recipient-domain`, `envelope.targets` and `message.recipients` hold the bare address. `message.headers.to` keeps the full `To` header, display names included. A `to` with several recipients gives one event per recipient.
+- Event `id`s are 22-character URL-safe base64 strings, like Mailgun's.
+- Payloads include `domain.name` and `account.id`, which Mailgun added in February 2026. `account.id` is the owning subaccount's ID, or the mock's primary account ID `5f0c7a2e9b1d4c3a8e6f1b2d`.
+
+### Domain sending keys
+
+With `authentication.auth_mode` set to `managed_keys`, the mock accepts keys issued on the API Keys page and keys created with `POST /v1/keys` (unless disabled or expired). A domain sending key (`role=sending` with `domain_name`) can only `POST /v3/{its domain}/messages` and `/messages.mime`; every other call gets 401, as on Mailgun.
 
 ## Development
 

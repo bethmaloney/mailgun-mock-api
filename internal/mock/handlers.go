@@ -35,6 +35,11 @@ type DomainBehaviorConfig struct {
 }
 
 // WebhookDeliveryConfig holds webhook delivery settings.
+//
+// WebhookRetryMode controls what happens when a webhook URL answers anything
+// other than 200 or 406: "immediate" retries straight away (same number of
+// attempts as Mailgun, no waiting, so tests can exercise retries), and
+// "realistic" waits Mailgun's real schedule of 5m, 10m, 15m, 1h, 2h and 4h.
 type WebhookDeliveryConfig struct {
 	WebhookRetryMode string `json:"webhook_retry_mode"`
 	WebhookTimeoutMs int    `json:"webhook_timeout_ms"`
@@ -61,6 +66,11 @@ type MockConfig struct {
 	Authentication  AuthenticationConfig  `json:"authentication"`
 	Storage         StorageConfig         `json:"storage"`
 }
+
+// AccountID is the mock's primary account ID. Mailgun includes it as
+// account.id in event and webhook payloads; events for a subaccount's domain
+// carry the subaccount ID instead.
+const AccountID = "5f0c7a2e9b1d4c3a8e6f1b2d"
 
 // defaultConfig returns a MockConfig initialized with default values.
 func defaultConfig() MockConfig {
@@ -93,10 +103,17 @@ func defaultConfig() MockConfig {
 
 // Handlers holds the database connection and mock configuration.
 type Handlers struct {
-	db     *gorm.DB
-	config MockConfig
-	hub    *ws.Hub
-	cfg    *config.Config
+	db         *gorm.DB
+	config     MockConfig
+	hub        *ws.Hub
+	cfg        *config.Config
+	resetHooks []func()
+}
+
+// OnReset registers a function that ResetAll calls after clearing data, such
+// as cancelling pending webhook retries.
+func (h *Handlers) OnReset(fn func()) {
+	h.resetHooks = append(h.resetHooks, fn)
 }
 
 // SetHub sets the WebSocket hub used for broadcasting events.
@@ -178,7 +195,6 @@ func (h *Handlers) UpdateConfig(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-
 	response.RespondJSON(w, http.StatusOK, h.config)
 }
 
@@ -239,6 +255,9 @@ func (h *Handlers) ResetAll(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	h.config = defaultConfig()
+	for _, fn := range h.resetHooks {
+		fn()
+	}
 	response.RespondSuccess(w, "All data has been reset")
 	if h.hub != nil {
 		h.hub.Broadcast <- ws.BroadcastMessage{Type: "data.reset", Data: nil}

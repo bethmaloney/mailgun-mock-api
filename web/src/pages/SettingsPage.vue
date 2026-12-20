@@ -490,7 +490,7 @@ onMounted(() => {
           <div class="setting-row">
             <div class="setting-info">
               <label for="webhook-retry-mode">Retry Mode</label>
-              <span class="setting-help">How webhook delivery retries are handled</span>
+              <span class="setting-help">Webhooks answering anything but 200 or 406 are retried up to 6 times: Immediate retries straight away (for tests), Realistic waits Mailgun's 5m, 10m, 15m, 1h, 2h and 4h</span>
             </div>
             <div class="setting-control">
               <select

@@ -91,6 +91,12 @@ func New(ctx context.Context, db *gorm.DB, cfg *config.Config, v *auth.Validator
 	// Webhook handlers
 	wh := webhook.NewHandlers(db, h.Config())
 
+	// Webhook dispatcher: every stored event is POSTed to its subscribed
+	// webhook URLs. A reset cancels pending retries.
+	wd := webhook.NewDispatcher(db, h.Config())
+	eh.SetDispatcher(wd)
+	h.OnReset(wd.CancelPending)
+
 	// Route handlers
 	rth := route.NewHandlers(db)
 
@@ -450,7 +456,7 @@ func New(ctx context.Context, db *gorm.DB, cfg *config.Config, v *auth.Validator
 		r.Post("/inbound/{domain}", rth.SimulateInbound)
 		// Mock webhook inspection
 		r.Get("/webhooks/deliveries", wh.ListDeliveries)
-		r.Post("/webhooks/trigger", wh.TriggerWebhook)
+		r.Post("/webhooks/trigger", eh.TriggerWebhook)
 		// Mock event triggers
 		r.Route("/events/{domain}", func(r chi.Router) {
 			r.Post("/deliver/{message_id}", eh.TriggerDeliver)

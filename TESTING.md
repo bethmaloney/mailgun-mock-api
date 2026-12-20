@@ -372,7 +372,8 @@ Control-plane endpoints unique to the mock server.
 | 14.8 | Trigger click event | POST | `/mock/events/{domain}/click/{message_id}` | Simulate click |
 | 14.9 | Trigger unsubscribe event | POST | `/mock/events/{domain}/unsubscribe/{message_id}` | Simulate unsub |
 | 14.10 | Trigger complain event | POST | `/mock/events/{domain}/complain/{message_id}` | Simulate complaint |
-| 14.11 | Webhook delivery log | GET | `/mock/webhooks/deliveries` | Inspect webhook deliveries |
+| 14.11 | Webhook delivery log | GET | `/mock/webhooks/deliveries` | Inspect webhook deliveries (one row per attempt) |
+| 14.11a | Trigger webhook | POST | `/mock/webhooks/trigger` | Send one signed webhook without storing an event |
 | 14.12 | Simulate inbound email | POST | `/mock/inbound/{domain}` | Test routes |
 | 14.13 | Get mock config | GET | `/mock/config` | Current settings |
 | 14.14 | Update mock config | PUT | `/mock/config` | Change behavior |

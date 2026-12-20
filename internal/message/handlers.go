@@ -9,7 +9,6 @@ import (
 	"io"
 	"mime"
 	"net/http"
-	"net/mail"
 	"path/filepath"
 	"strings"
 	"time"
@@ -333,29 +332,30 @@ func (h *Handlers) SendMessage(w http.ResponseWriter, r *http.Request) {
 		tag.EnsureTags(h.db, domainName, tags)
 	}
 
-	// Generate events for each recipient
+	// Generate events for each recipient. Mailgun reports the bare address
+	// in recipient, envelope.targets and message.recipients, and keeps the
+	// full To header (display names included) in message.headers.to.
 	if h.eventHandlers != nil {
-		recipients := parseRecipients(to)
-		expandedRecipients := h.expandMailingLists(recipients)
-		for _, recipient := range expandedRecipients {
-			_ = h.eventHandlers.GenerateAcceptedEvent(
-				domainName, messageID, storageKey, from, recipient, subject,
-				tagsJSON, string(customVariablesJSON),
-			)
+		info := event.MessageInfo{
+			DomainName:    domainName,
+			MessageID:     messageID,
+			StorageKey:    storageKey,
+			From:          from,
+			To:            to,
+			Subject:       subject,
+			Tags:          tagsJSON,
+			UserVariables: string(customVariablesJSON),
+		}
+		for _, recipient := range h.expandMailingLists(event.ParseRecipients(to)) {
+			_ = h.eventHandlers.GenerateAcceptedEvent(info, recipient)
 
 			// Check if recipient is on any suppression list
 			suppressionReason := h.eventHandlers.CheckSuppression(domainName, recipient, tagsJSON)
 			if suppressionReason != "" {
 				// Generate a suppression failed event instead of delivery
-				_ = h.eventHandlers.GenerateSuppressionFailedEvent(
-					domainName, messageID, storageKey, from, recipient, subject,
-					tagsJSON, string(customVariablesJSON), suppressionReason,
-				)
+				_ = h.eventHandlers.GenerateSuppressionFailedEvent(info, recipient, suppressionReason)
 			} else if h.config != nil && h.config.EventGeneration.AutoDeliver && h.config.EventGeneration.DeliveryDelayMs == 0 {
-				_ = h.eventHandlers.GenerateDeliveryEvent(
-					domainName, messageID, storageKey, from, recipient, subject,
-					tagsJSON, string(customVariablesJSON),
-				)
+				_ = h.eventHandlers.GenerateDeliveryEvent(info, recipient)
 			}
 		}
 	}
@@ -480,23 +480,14 @@ type mailingListMemberLookup struct {
 
 func (mailingListMemberLookup) TableName() string { return "mailing_list_members" }
 
-// extractEmail extracts the bare email address from a string that may include
-// a display name (e.g. "Alice <alice@example.com>"). If parsing fails, the
-// original string is returned as-is.
-func extractEmail(addr string) string {
-	if parsed, err := mail.ParseAddress(addr); err == nil {
-		return parsed.Address
-	}
-	return addr
-}
-
-// expandMailingLists checks each recipient against the mailing_lists table.
-// If a recipient matches a mailing list address, it is replaced with all
-// subscribed members of that list. Non-list addresses pass through unchanged.
+// expandMailingLists checks each recipient (a bare address) against the
+// mailing_lists table. If a recipient matches a mailing list address, it is
+// replaced with all subscribed members of that list. Non-list addresses pass
+// through unchanged.
 func (h *Handlers) expandMailingLists(recipients []string) []string {
 	var expanded []string
 	for _, recipient := range recipients {
-		bareEmail := extractEmail(recipient)
+		bareEmail := recipient
 		var ml mailingListLookup
 		if err := h.db.Where("address = ?", bareEmail).First(&ml).Error; err != nil {
 			// Not a mailing list — keep as-is
@@ -511,19 +502,6 @@ func (h *Handlers) expandMailingLists(recipients []string) []string {
 		}
 	}
 	return expanded
-}
-
-// parseRecipients splits a comma-separated list of email addresses and trims whitespace.
-func parseRecipients(to string) []string {
-	parts := strings.Split(to, ",")
-	var recipients []string
-	for _, p := range parts {
-		p = strings.TrimSpace(p)
-		if p != "" {
-			recipients = append(recipients, p)
-		}
-	}
-	return recipients
 }
 
 // GetMessage handles GET /v3/domains/{domain_name}/messages/{storage_key}.

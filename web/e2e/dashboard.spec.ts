@@ -177,21 +177,13 @@ test.describe("Dashboard", () => {
       url: "http://localhost:9999/test-hook",
     });
 
-    // Send a message so we have a message_id to reference
-    const sendResult = await api.sendMessage(DOMAIN, {
+    // Sending a message fires the delivered webhook (auto-deliver is on), so
+    // the delivery shows up without a manual trigger.
+    await api.sendMessage(DOMAIN, {
       from: `sender@${DOMAIN}`,
       to: `recipient@${DOMAIN}`,
       subject: "Webhook delivery test",
       text: "testing webhook deliveries",
-    });
-    const messageId = sendResult.id as string;
-
-    // Explicitly trigger the webhook delivery via the mock API
-    await api.triggerWebhook({
-      domain: DOMAIN,
-      event_type: "delivered",
-      recipient: `recipient@${DOMAIN}`,
-      message_id: messageId,
     });
 
     await page.goto("/");
